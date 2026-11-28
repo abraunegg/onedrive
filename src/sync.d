@@ -1301,7 +1301,7 @@ class SyncEngine {
 
 		// If singleDirectoryScope is false, we are not targeting a single directory
 		// but if true, the target 'could' be a shared folder - so dont try and scan it again
-		if (!singleDirectoryScope) {
+		if (!exitHandlerTriggered && !singleDirectoryScope) {
 			// OneDrive Shared Folder Handling
 			if (appConfig.accountType == "personal") {
 				// Personal Account Type
@@ -1310,6 +1310,7 @@ class SyncEngine {
 				// Get the Remote Items from the Database
 				Item[] remoteItems = itemDB.selectRemoteItems();
 				foreach (remoteItem; remoteItems) {
+					if (exitHandlerTriggered) break;
 					// Check if this path is specifically excluded by 'skip_dir', but only if 'skip_dir' is not empty
 					if (appConfig.getValueString("skip_dir") != "") {
 						// The path that needs to be checked needs to include the '/'
@@ -1348,6 +1349,7 @@ class SyncEngine {
 					Item[] remoteItems = itemDB.selectRemoteItems();
 
 					foreach (remoteItem; remoteItems) {
+						if (exitHandlerTriggered) break;
 						// As all remote items are returned, including files, we only want to process directories here
 						if (remoteItem.remoteType == ItemType.dir) {
 							// Check if this path is specifically excluded by 'skip_dir', but only if 'skip_dir' is not empty
@@ -1386,7 +1388,7 @@ class SyncEngine {
 					remoteItems = [];
 
 					// OneDrive Business Shared File Handling - but only if this option is enabled
-					if (appConfig.getValueBool("sync_business_shared_files")) {
+					if (!exitHandlerTriggered && appConfig.getValueBool("sync_business_shared_files")) {
 						// We need to create a 'new' local folder in the 'sync_dir' where these shared files & associated folder structure will reside
 						// Whilst these files are synced locally, the entire folder structure will need to be excluded from syncing back to OneDrive
 						// But file changes , *if any* , will need to be synced back to the original shared file location
@@ -1950,6 +1952,11 @@ class SyncEngine {
 
 				// Process the change set
 				foreach (onedriveJSONItem; jsonArrayToProcess) {
+					// Check if exitHandlerTriggered is true
+					if (exitHandlerTriggered) {
+						break;
+					}
+
 					// increment change count for this item
 					changeCount++;
 
@@ -2148,6 +2155,11 @@ class SyncEngine {
 			// For each batch, process the JSON items that need to be now processed.
 			// 'root' and deleted objects have already been handled
 			foreach (batchOfJSONItems; jsonItemsToProcess.chunks(batchSize)) {
+				// Check if exitHandlerTriggered is true
+				if (exitHandlerTriggered) {
+					break;
+				}
+
 				// Chunk the total items to process into 500 lot items
 				batchesProcessed++;
 				if (appConfig.verbosityCount == 0) {
@@ -2348,6 +2360,11 @@ class SyncEngine {
 		enum size_t batchSize = 500;
 
 		while ((jsonItemsToProcess.length >= batchSize) || (flushRemainder && !jsonItemsToProcess.empty)) {
+			// Check if exitHandlerTriggered is true
+			if (exitHandlerTriggered) {
+				break;
+			}
+
 			size_t batchItemCount = (jsonItemsToProcess.length >= batchSize) ? batchSize : jsonItemsToProcess.length;
 			JSONValue[] batchOfJSONItems = jsonItemsToProcess[0 .. batchItemCount];
 
@@ -3617,7 +3634,7 @@ class SyncEngine {
 		}
 
 		// Are there any items to delete locally? Cleanup space locally first
-		if (!idsToDelete.empty) {
+		if (!exitHandlerTriggered && !idsToDelete.empty) {
 			// There are elements that potentially need to be deleted locally
 			if (verboseLogging) {addLogEntry("Items to potentially delete locally: " ~ to!string(idsToDelete.length), ["verbose"]);}
 
@@ -6569,6 +6586,11 @@ class SyncEngine {
 		bool authoritativeCleanupPassRequired = shouldPerformAuthoritativeCleanupPass();
 		// Use the array we populate, rather than selecting all distinct driveId's from the database
 		foreach (driveId; consistencyCheckDriveIdsArray) {
+			// Check if exitHandlerTriggered is true
+			if (exitHandlerTriggered) {
+				break;
+			}
+
 			// Make the logging more accurate - we cant update driveId as this then breaks the below queries
 			if (verboseLogging) {addLogEntry("Processing DB entries for this Drive ID: " ~ driveId, ["verbose"]);}
 
@@ -6599,6 +6621,11 @@ class SyncEngine {
 				// For each unique OneDrive driveID we know about
 				Item[] outOfSyncItems = itemDB.selectOutOfSyncItems(driveId);
 				foreach (outOfSyncItem; outOfSyncItems) {
+					// Check if exitHandlerTriggered is true
+					if (exitHandlerTriggered) {
+						break;
+					}
+
 					if (appConfig.getValueBool("check_nosync")) {
 						string outOfSyncLocalPath = buildNormalizedPath(computeItemPath(outOfSyncItem.driveId, outOfSyncItem.id));
 						if (pathIsProtectedByNoSync(outOfSyncLocalPath)) {
@@ -6673,6 +6700,8 @@ class SyncEngine {
 				// Clear array
 				outOfSyncItems = [];
 
+				if (exitHandlerTriggered) break;
+
 				// Fetch database items associated with this path
 				if (singleDirectoryScope) {
 					// Use the --single-directory items we previously configured
@@ -6690,6 +6719,11 @@ class SyncEngine {
 
 				// Process each database item associated with the driveId
 				foreach(dbItem; driveItems) {
+					// Check if exitHandlerTriggered is true
+					if (exitHandlerTriggered) {
+						break;
+					}
+
 					// Does it still exist on disk in the location the DB thinks it is
 					checkDatabaseItemForConsistency(dbItem);
 				}
@@ -6703,6 +6737,11 @@ class SyncEngine {
 
 				// Process each database item associated with the driveId
 				foreach(dbItem; driveItems) {
+					// Check if exitHandlerTriggered is true
+					if (exitHandlerTriggered) {
+						break;
+					}
+
 					// Does it still exist on disk in the location the DB thinks it is
 					checkDatabaseItemForConsistency(dbItem);
 				}
@@ -6720,13 +6759,18 @@ class SyncEngine {
 		}
 
 		// Are we doing a --download-only sync?
-		if (!appConfig.getValueBool("download_only")) {
+		if (!exitHandlerTriggered && !appConfig.getValueBool("download_only")) {
 
 			// Do we have any known items, where they have been deleted locally, that now need to be deleted online?
 			if (databaseItemsToDeleteOnline.length > 0) {
 				// There are items to delete online
 				addLogEntry("Deleted local items to delete on Microsoft OneDrive: " ~ to!string(databaseItemsToDeleteOnline.length));
 				foreach(localItemToDeleteOnline; databaseItemsToDeleteOnline) {
+					// Check if exitHandlerTriggered is true
+					if (exitHandlerTriggered) {
+						break;
+					}
+
 					// Upload to OneDrive the instruction to delete this item. This will handle the 'noRemoteDelete' flag if set
 					uploadDeletedItem(localItemToDeleteOnline.dbItem, localItemToDeleteOnline.localFilePath);
 				}
@@ -6735,7 +6779,7 @@ class SyncEngine {
 			}
 
 			// Do we have any known items, where the content has changed locally, that needs to be uploaded?
-			if (databaseItemsWhereContentHasChanged.length > 0) {
+			if (!exitHandlerTriggered && databaseItemsWhereContentHasChanged.length > 0) {
 				// There are changed local files that were in the DB to upload
 				addLogEntry("Changed local items to upload to Microsoft OneDrive: " ~ to!string(databaseItemsWhereContentHasChanged.length));
 				processChangedLocalItemsToUpload();
@@ -6746,7 +6790,7 @@ class SyncEngine {
 
 		// The generated-delta authoritative cleanup has completed; avoid treating later
 		// API-signal fast passes as authoritative before the next monitor interval.
-		if (isMonitorDownloadOnlyCleanupLocalFilesMode() && authoritativeCleanupPassRequired && appConfig.fullScanTrueUpRequired) {
+		if (!exitHandlerTriggered && isMonitorDownloadOnlyCleanupLocalFilesMode() && authoritativeCleanupPassRequired && appConfig.fullScanTrueUpRequired) {
 			if (debugLogging) {addLogEntry("Unsetting fullScanTrueUpRequired after authoritative cleanup pass", ["debug"]);}
 			appConfig.fullScanTrueUpRequired = false;
 		}
@@ -6760,6 +6804,11 @@ class SyncEngine {
 
 	// Check this Database Item for its consistency on disk
 	void checkDatabaseItemForConsistency(Item dbItem) {
+		// Check if exitHandlerTriggered is true
+		if (exitHandlerTriggered) {
+			return;
+		}
+
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -7102,6 +7151,11 @@ class SyncEngine {
 						// loop through the children
 						Item[] childrenFromDatabase = itemDB.selectChildren(dbItem.driveId, dbItem.id);
 						foreach (Item child; childrenFromDatabase) {
+							// Check if exitHandlerTriggered is true
+							if (exitHandlerTriggered) {
+								break;
+							}
+
 							checkDatabaseItemForConsistency(child);
 						}
 						// Clear DB response array
@@ -7151,6 +7205,11 @@ class SyncEngine {
 						// loop through the children
 						Item[] childrenFromDatabase = itemDB.selectChildren(dbItem.driveId, dbItem.id);
 						foreach (Item child; childrenFromDatabase) {
+							// Check if exitHandlerTriggered is true
+							if (exitHandlerTriggered) {
+								break;
+							}
+
 							checkDatabaseItemForConsistency(child);
 						}
 						// Clear DB response array
@@ -8260,6 +8319,11 @@ class SyncEngine {
 
 		// For each batch of files to upload, upload the changed data to OneDrive
 		foreach (chunk; databaseItemsWhereContentHasChanged.chunks(batchSize)) {
+			// Check if exitHandlerTriggered is true
+			if (exitHandlerTriggered) {
+				break;
+			}
+
 			processChangedLocalItemsToUploadInParallel(chunk);
 		}
 
@@ -9549,10 +9613,10 @@ class SyncEngine {
 		scanLocalFilesystemPathForNewDataToUpload(path);
 
 		// Create new directories online that has been identified
-		processNewDirectoriesToCreateOnline();
+		if (!exitHandlerTriggered) processNewDirectoriesToCreateOnline();
 
 		// Upload new data that has been identified
-		processNewLocalItemsToUpload();
+		if (!exitHandlerTriggered) processNewLocalItemsToUpload();
 
 		// Display function processing time if configured to do so
 		if (appConfig.getValueBool("display_processing_time") && debugLogging) {
@@ -9711,6 +9775,11 @@ class SyncEngine {
 
 	// Create new directories online
 	void processNewDirectoriesToCreateOnline() {
+		// Check if exitHandlerTriggered is true
+		if (exitHandlerTriggered) {
+			return;
+		}
+
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -9866,6 +9935,11 @@ class SyncEngine {
 
 	// Scan this path for new data
 	void scanPathForNewData(string path) {
+		// Check if exitHandlerTriggered is true
+		if (exitHandlerTriggered) {
+			return;
+		}
+
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -10049,6 +10123,11 @@ class SyncEngine {
 								auto directoryEntries = dirEntries(path, SpanMode.shallow);
 
 								foreach (DirEntry child; directoryEntries) {
+									// Check if exitHandlerTriggered is true
+									if (exitHandlerTriggered) {
+										break;
+									}
+
 									// Normalise the child path once and use it consistently everywhere
 									string normalisedChildPath = ensureStartsWithDotSlash(buildNormalizedPath(child.name));
 
@@ -10134,6 +10213,8 @@ class SyncEngine {
 								// Clear directoryEntries
 								object.destroy(directoryEntries);
 
+								if (exitHandlerTriggered) return;
+
 								// Determine whether the parent path itself should be removed
 								bool parentalPathShouldBeRemoved = true;
 								string normalisedParentPath = ensureStartsWithDotSlash(buildNormalizedPath(path));
@@ -10193,12 +10274,17 @@ class SyncEngine {
 					}
 
 					// Do we actually traverse this path?
-					if (!skipFolderTraverse) {
+					if (!exitHandlerTriggered && !skipFolderTraverse) {
 						// Try and access this directory and any path below
 						if (exists(path)) {
 							try {
 								auto directoryEntries = dirEntries(path, SpanMode.shallow, false);
 								foreach (DirEntry entry; directoryEntries) {
+									// Check if exitHandlerTriggered is true
+									if (exitHandlerTriggered) {
+										break;
+									}
+
 									currentPath = entry.name;
 									scanPathForNewData(entry.name);
 								}
@@ -10221,7 +10307,7 @@ class SyncEngine {
 					}
 
 					// Remove an eligible empty parent only after its children were processed.
-					if (cleanupParentAfterTraversal) {
+					if (!exitHandlerTriggered && cleanupParentAfterTraversal) {
 						// This parent is a candidate; removal occurs only when actually empty.
 
 						// are we in a --dry-run scenario?
@@ -10396,6 +10482,11 @@ class SyncEngine {
 								try {
 									auto directoryEntries = dirEntries(path, SpanMode.shallow, false);
 									foreach (DirEntry entry; directoryEntries) {
+										// Check if exitHandlerTriggered is true
+										if (exitHandlerTriggered) {
+											break;
+										}
+
 										currentPath = entry.name;
 										scanPathForNewData(entry.name);
 									}
@@ -14175,6 +14266,11 @@ class SyncEngine {
 			}
 
 			foreach (child; topLevelChildren["value"].array) {
+				// Check if exitHandlerTriggered is true
+				if (exitHandlerTriggered) {
+					break;
+				}
+
 				if (sharedFolderDeltaGeneration) {
 					// /children was queried for the verified owner root ID: its immediate
 					// children's parentReference.path is the exact owner-side root path.
@@ -14289,6 +14385,11 @@ class SyncEngine {
 
 	// Query the OneDrive API for the specified child id for any children objects
 	void queryForChildren(string driveId, string idToQuery, string childParentPath, string pathForLogging, ref long jsonItemsReceived, ref long generatedDeltaItemsSubmittedForProcessing, ref long generatedDeltaBatchesProcessed, long responseBundleCount) {
+		// Check if exitHandlerTriggered is true
+		if (exitHandlerTriggered) {
+			return;
+		}
+
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -14364,6 +14465,11 @@ class SyncEngine {
 					if (verboseLogging) {addLogEntry("Adding " ~ to!string(count(thisLevelChildren["value"].array)) ~ " OneDrive JSON items for further processing from " ~ pathForLogging, ["verbose"]);}
 				}
 				foreach (child; thisLevelChildren["value"].array) {
+					// Check if exitHandlerTriggered is true
+					if (exitHandlerTriggered) {
+						break;
+					}
+
 					// Check for any Client Side Filtering here ... we should skip querying the OneDrive API for 'folders' that we are going to just process and skip anyway.
 					// This avoids needless calls to the OneDrive API, and potentially speeds up this process.
 					if (!checkJSONAgainstClientSideFiltering(child)) {
