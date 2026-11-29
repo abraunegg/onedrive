@@ -2013,8 +2013,6 @@ class SyncEngine {
 					// Close out the '....' being printed to the console
 					completeProcessingDots();
 				}
-			} else {
-				if (verboseLogging) {addLogEntry("Finished processing /delta JSON response from the OneDrive API", ["verbose"]);}
 			}
 
 			// Do not unset fullScanTrueUpRequired here. A native tokenless /delta
@@ -2029,10 +2027,12 @@ class SyncEngine {
 			// this preserves the existing enumerate-then-reconcile ordering exactly.
 			processJSONItemsInBoundedBatches(nativeDeltaBatchesProcessed, true);
 
+			if ((appConfig.verbosityCount != 0) && verboseLogging && !exitHandlerTriggered) {addLogEntry("Finished processing /delta JSON response from the OneDrive API", ["verbose"]);}
+
 			// Native /delta applicable items have already been reconciled incrementally
 			// while enumeration was in progress. Preserve the previous user-facing
 			// processing visibility as a completion message using the independent total.
-			if ((!appConfig.suppressLoggingOutput) && (nativeDeltaItemsSubmittedForProcessing > 0)) {
+			if (!exitHandlerTriggered && (!appConfig.suppressLoggingOutput) && (nativeDeltaItemsSubmittedForProcessing > 0)) {
 				addLogEntry("Processed " ~ to!string(nativeDeltaItemsSubmittedForProcessing) ~ " applicable JSON items received from Microsoft OneDrive");
 			}
 		} else {
@@ -2096,13 +2096,17 @@ class SyncEngine {
 
 			if (debugLogging) {addLogEntry(debugLogBreakType1, ["debug"]);}
 
-			if (!appConfig.suppressLoggingOutput) {
+			if (!exitHandlerTriggered && !appConfig.suppressLoggingOutput) {
 				addLogEntry("Finished processing self generated /delta JSON response from the OneDrive API");
 			}
 
-			if ((!appConfig.suppressLoggingOutput) && (generatedDeltaItemsSubmittedForProcessing > 0)) {
+			if (!exitHandlerTriggered && (!appConfig.suppressLoggingOutput) && (generatedDeltaItemsSubmittedForProcessing > 0)) {
 				addLogEntry("Processed " ~ to!string(generatedDeltaItemsSubmittedForProcessing) ~ " applicable JSON items received from Microsoft OneDrive");
 			}
+		}
+
+		if (exitHandlerTriggered && !appConfig.suppressLoggingOutput) {
+			addLogEntry("Interrupted /delta JSON response processing due to application exit request");
 		}
 
 		// Cleanup deltaChanges as this is no longer needed
@@ -2157,6 +2161,7 @@ class SyncEngine {
 			foreach (batchOfJSONItems; jsonItemsToProcess.chunks(batchSize)) {
 				// Check if exitHandlerTriggered is true
 				if (exitHandlerTriggered) {
+					if (debugLogging) {addLogEntry("Abandoning JSON item processing due to application exit request", ["debug"]);}
 					break;
 				}
 
@@ -2212,7 +2217,7 @@ class SyncEngine {
 				addLogEntry("Number of JSON items to process is: " ~ to!string(jsonItemsToProcess.length), ["debug"]);
 				addLogEntry("Number of JSON items processed was: " ~ to!string(processedCount), ["debug"]);
 				addLogEntry("", ["debug"]);
-				string jsonProcessingCompleteLineEntry = format("Processing of JSON items from driveId %s and itemId %s is complete", driveIdToQuery, itemIdToQuery);
+				string jsonProcessingCompleteLineEntry = format("Processing of JSON items from driveId %s and itemId %s %s", driveIdToQuery, itemIdToQuery, exitHandlerTriggered ? "was interrupted due to application exit request" : "is complete");
 				addLogEntry(jsonProcessingCompleteLineEntry, ["debug"]);
 				addLogEntry("", ["debug"]);
 			}
@@ -2234,7 +2239,7 @@ class SyncEngine {
 		} else {
 			// Bounded enumeration may have already processed all applicable JSON, leaving
 			// an intentionally empty queue at this point.
-			if ((jsonItemsSubmittedForFurtherProcessing == 0) && (!appConfig.suppressLoggingOutput)) {
+			if (!exitHandlerTriggered && (jsonItemsSubmittedForFurtherProcessing == 0) && (!appConfig.suppressLoggingOutput)) {
 				addLogEntry("No changes or items that can be applied were discovered while processing the data received from Microsoft OneDrive");
 			}
 		}
@@ -2362,6 +2367,7 @@ class SyncEngine {
 		while ((jsonItemsToProcess.length >= batchSize) || (flushRemainder && !jsonItemsToProcess.empty)) {
 			// Check if exitHandlerTriggered is true
 			if (exitHandlerTriggered) {
+				if (debugLogging) {addLogEntry("Abandoning JSON item processing due to application exit request", ["debug"]);}
 				break;
 			}
 
@@ -6588,6 +6594,7 @@ class SyncEngine {
 		foreach (driveId; consistencyCheckDriveIdsArray) {
 			// Check if exitHandlerTriggered is true
 			if (exitHandlerTriggered) {
+				if (debugLogging) {addLogEntry("Abandoning database consistency and integrity check due to application exit request", ["debug"]);}
 				break;
 			}
 
@@ -6759,7 +6766,9 @@ class SyncEngine {
 		}
 
 		// Are we doing a --download-only sync?
-		if (!exitHandlerTriggered && !appConfig.getValueBool("download_only")) {
+		if (exitHandlerTriggered) {
+			if (debugLogging) {addLogEntry("Not performing online cleanup after database consistency and integrity check due to application exit request", ["debug"]);}
+		} else if (!appConfig.getValueBool("download_only")) {
 
 			// Do we have any known items, where they have been deleted locally, that now need to be deleted online?
 			if (databaseItemsToDeleteOnline.length > 0) {
