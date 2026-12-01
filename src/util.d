@@ -2241,7 +2241,11 @@ bool hasLastModifiedByUserDisplayName(const ref JSONValue item) {
 
 // Check Intune JSON response for 'accessToken'
 bool hasAccessTokenData(const ref JSONValue item) {
-	return ("accessToken" in item) != null;
+	return (item.type == JSONType.object) &&
+		   ((("error" in item) == null) || (item["error"].type == JSONType.null_)) &&
+		   (("accessToken" in item) != null) &&
+		   (item["accessToken"].type == JSONType.string) &&
+		   !strip(item["accessToken"].str).empty;
 }
 
 // Check Intune JSON response for 'account'
@@ -2251,7 +2255,14 @@ bool hasAccountData(const ref JSONValue item) {
 
 // Check Intune JSON response for 'expiresOn'
 bool hasExpiresOn(const ref JSONValue item) {
-	return ("expiresOn" in item) != null;
+	if (item.type != JSONType.object || ("expiresOn" in item) == null || item["expiresOn"].type != JSONType.integer) {
+		return false;
+	}
+	// Broker expiry is milliseconds since the Unix epoch; consumption uses whole seconds.
+	long expiresOnSeconds = item["expiresOn"].integer / 1000;
+	// Guard SysTime's signed 100-nanosecond representation against overflow.
+	return expiresOnSeconds > Clock.currTime().toUnixTime() &&
+		   expiresOnSeconds <= (long.max / 10_000_000 - 62_135_596_800L);
 }
 
 // Resumable Download checks

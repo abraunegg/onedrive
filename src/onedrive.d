@@ -631,31 +631,7 @@ class OneDriveApi {
 			}
 			// Do we have a saved account file?
 			if (!exists(appConfig.intuneAccountDetailsFilePath)) {
-				// No file exists locally
-				auto intuneAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
-				JSONValue intuneBrokerJSONData = intuneAuthResult.brokerTokenResponse;
-
-				// Is the response JSON data valid?
-				if ((intuneBrokerJSONData.type() == JSONType.object)) {
-					// Does the JSON data have the required authentication elements:
-					// - accessToken
-					// - account
-					// - expiresOn
-					if ((hasAccessTokenData(intuneBrokerJSONData)) && (hasUsableIntuneAccountData(intuneBrokerJSONData)) && (hasExpiresOn(intuneBrokerJSONData))) {
-						// Details exist
-						processIntuneResponse(intuneBrokerJSONData);
-						// Return that we are authenticated
-						return true;
-					} else {
-						// no ... expected values not available
-						addLogEntry("Required JSON elements are not present in the Intune JSON response");
-						return false;
-					}
-				} else {
-					// Not a valid JSON response
-					addLogEntry("Invalid JSON Intune JSON response when attempting access authentication");
-					return false;
-				}
+				return authoriseIntuneWithoutSavedAccount();
 			} else {
 				// The account information is available in a saved file. Read this file in and attempt a silent authentication
 				try {
@@ -666,8 +642,12 @@ class OneDriveApi {
 						addLogEntry("The 'intune_account' file exists but is empty: " ~ appConfig.intuneAccountDetailsFilePath);
 						// No .. remove the file and perform the interactive authentication
 						safeRemove(appConfig.intuneAccountDetailsFilePath);
-						// Attempt interactive authentication
-						return authorise();
+						if (exists(appConfig.intuneAccountDetailsFilePath)) {
+							addLogEntry("Unable to remove the invalid 'intune_account' file: " ~ appConfig.intuneAccountDetailsFilePath);
+							return false;
+						}
+						appConfig.intuneAccountDetails = "";
+						return authoriseIntuneWithoutSavedAccount();
 					} else {
 						// We have loaded some Intune Account details, try and use them
 						auto intuneAuthResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl);
@@ -678,7 +658,7 @@ class OneDriveApi {
 							// - accessToken
 							// - account (embedded or recoverable via broker)
 							// - expiresOn
-							if ((hasAccessTokenData(intuneBrokerJSONData)) && (hasUsableIntuneAccountData(intuneBrokerJSONData)) && (hasExpiresOn(intuneBrokerJSONData))) {
+							if ((hasAccessTokenData(intuneBrokerJSONData)) && (hasExpiresOn(intuneBrokerJSONData)) && (hasUsableIntuneAccountData(intuneBrokerJSONData))) {
 								// Details exist
 								processIntuneResponse(intuneBrokerJSONData);
 								// Return that we are authenticated
@@ -690,7 +670,7 @@ class OneDriveApi {
 								auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
 								JSONValue interactiveBrokerJSONData = interactiveAuthResult.brokerTokenResponse;
 								if ((interactiveBrokerJSONData.type() == JSONType.object)) {
-									if ((hasAccessTokenData(interactiveBrokerJSONData)) && (hasUsableIntuneAccountData(interactiveBrokerJSONData)) && (hasExpiresOn(interactiveBrokerJSONData))) {
+									if ((hasAccessTokenData(interactiveBrokerJSONData)) && (hasExpiresOn(interactiveBrokerJSONData)) && (hasUsableIntuneAccountData(interactiveBrokerJSONData))) {
 										processIntuneResponse(interactiveBrokerJSONData);
 										return true;
 									} else {
@@ -705,9 +685,12 @@ class OneDriveApi {
 						} else {
 							// No .. remove the file and perform the interactive authentication
 							safeRemove(appConfig.intuneAccountDetailsFilePath);
-							// Attempt interactive authentication
-							authorise();
-							return true;
+							if (exists(appConfig.intuneAccountDetailsFilePath)) {
+								addLogEntry("Unable to remove the invalid 'intune_account' file: " ~ appConfig.intuneAccountDetailsFilePath);
+								return false;
+							}
+							appConfig.intuneAccountDetails = "";
+							return authoriseIntuneWithoutSavedAccount();
 						}
 					}
 				} catch (FileException exception) {
@@ -1046,6 +1029,35 @@ class OneDriveApi {
 		}
 	}
 
+	// Authenticate without re-entering the saved Intune account file path.
+	private bool authoriseIntuneWithoutSavedAccount() {
+		// No file exists locally
+		auto intuneAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
+		JSONValue intuneBrokerJSONData = intuneAuthResult.brokerTokenResponse;
+
+		// Is the response JSON data valid?
+		if ((intuneBrokerJSONData.type() == JSONType.object)) {
+			// Does the JSON data have the required authentication elements:
+			// - accessToken
+			// - account
+			// - expiresOn
+			if ((hasAccessTokenData(intuneBrokerJSONData)) && (hasExpiresOn(intuneBrokerJSONData)) && (hasUsableIntuneAccountData(intuneBrokerJSONData))) {
+				// Details exist
+				processIntuneResponse(intuneBrokerJSONData);
+				// Return that we are authenticated
+				return true;
+			} else {
+				// no ... expected values not available
+				addLogEntry("Required JSON elements are not present in the Intune JSON response");
+				return false;
+			}
+		} else {
+			// Not a valid JSON response
+			addLogEntry("Invalid JSON Intune JSON response when attempting access authentication");
+			return false;
+		}
+	}
+
 	// Does the Intune broker JSON already contain an 'account' object, or can we recover one from the broker?
 	bool hasUsableIntuneAccountData(JSONValue intuneBrokerJSONData) {
 		// Existing broker response already contains an account object
@@ -1070,7 +1082,9 @@ class OneDriveApi {
 		// If requested, always refresh account details from the live broker state
 		if (!forceBrokerRefresh) {
 			// If we already have valid cached account details in memory, reuse them
-			if (!appConfig.intuneAccountDetails.empty) {
+			JSONValue cachedAccount;
+			if (!appConfig.intuneAccountDetails.empty &&
+				try_parse_json_response(appConfig.intuneAccountDetails, cachedAccount) && cachedAccount.type == JSONType.object) {
 				return appConfig.intuneAccountDetails;
 			}
 		}
@@ -1114,7 +1128,7 @@ class OneDriveApi {
 
 		// In order to support silent renewal of the access token, store the Intune account data.
 		// Broker 3.0.1 interactive responses may not embed an "account" object, so recover it from the broker if needed.
-		if (("account" in intuneBrokerJSONData.object) !is null) {
+		if (("account" in intuneBrokerJSONData.object) !is null && intuneBrokerJSONData["account"].type == JSONType.object) {
 			appConfig.intuneAccountDetails = to!string(intuneBrokerJSONData["account"]);
 			if (debugLogging) {
 				addLogEntry("Using embedded Intune account details from brokerTokenResponse", ["debug"]);
@@ -1123,7 +1137,11 @@ class OneDriveApi {
 			if (debugLogging) {
 				addLogEntry("No embedded Intune account details present in brokerTokenResponse - recovering from Microsoft Identity Broker", ["debug"]);
 			}
-			appConfig.intuneAccountDetails = recoverIntuneAccountDataFromBroker(true);
+			// Retain the validated account if a second broker query fails.
+			string recoveredAccountJson = recoverIntuneAccountDataFromBroker(true);
+			if (!recoveredAccountJson.empty) {
+				appConfig.intuneAccountDetails = recoveredAccountJson;
+			}
 		}
 
 		// If we still do not have account details, do not write an empty file
@@ -2169,34 +2187,24 @@ class OneDriveApi {
 			// The client is configured to use Intune SSO via Microsoft Identity Broker dbus session
 			auto intuneAuthResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl);
 			JSONValue intuneBrokerJSONData = intuneAuthResult.brokerTokenResponse;
-			// Is the JSON data valid?
-			if ((intuneBrokerJSONData.type() == JSONType.object)) {
-				// Does the JSON data have the required renewal elements:
-				// - accessToken
-				// - account (embedded or recoverable via broker)
-				// - expiresOn
-				if ((hasAccessTokenData(intuneBrokerJSONData)) && (hasUsableIntuneAccountData(intuneBrokerJSONData)) && (hasExpiresOn(intuneBrokerJSONData))) {
-					// Details exist
-					processIntuneResponse(intuneBrokerJSONData);
-				} else {
-					// Broker 3.x can return an error payload for silent renewal; fall back to interactive broker auth.
-					if (debugLogging) {addLogEntry("Silent Intune access token renewal failed or returned an incomplete broker token response - falling back to interactive Intune authentication", ["debug"]);}
-					auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
-					JSONValue interactiveBrokerJSONData = interactiveAuthResult.brokerTokenResponse;
-					if ((interactiveBrokerJSONData.type() == JSONType.object)) {
-						if ((hasAccessTokenData(interactiveBrokerJSONData)) && (hasUsableIntuneAccountData(interactiveBrokerJSONData)) && (hasExpiresOn(interactiveBrokerJSONData))) {
-							processIntuneResponse(interactiveBrokerJSONData);
-						} else {
-							addLogEntry("Required Intune JSON elements are not present in the Intune JSON response");
-						}
-					} else {
-						addLogEntry("Invalid Intune JSON response when attempting fallback interactive access token renewal");
-					}
-				}
-			} else {
-				// Not a valid JSON response
-				addLogEntry("Invalid Intune JSON response when attempting access token renewal");
+			// Does the response contain usable Intune renewal data?
+			if ((hasAccessTokenData(intuneBrokerJSONData)) && (hasExpiresOn(intuneBrokerJSONData)) && (hasUsableIntuneAccountData(intuneBrokerJSONData))) {
+				processIntuneResponse(intuneBrokerJSONData);
+				if (Clock.currTime() < appConfig.accessTokenExpiration) return;
 			}
+
+			// Broker 3.x can return an error payload for silent renewal; fall back to interactive broker auth.
+			if (debugLogging) {addLogEntry("Silent Intune access token renewal failed or returned an incomplete broker token response - falling back to interactive Intune authentication", ["debug"]);}
+			auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
+			JSONValue interactiveBrokerJSONData = interactiveAuthResult.brokerTokenResponse;
+			if ((hasAccessTokenData(interactiveBrokerJSONData)) && (hasExpiresOn(interactiveBrokerJSONData)) && (hasUsableIntuneAccountData(interactiveBrokerJSONData))) {
+				processIntuneResponse(interactiveBrokerJSONData);
+				if (Clock.currTime() < appConfig.accessTokenExpiration) return;
+			}
+
+			// Do not issue further requests using the expired Intune token.
+			addLogEntry("ERROR: Unable to renew the Intune access token using Microsoft Identity Broker");
+			forceExit();
 		} else {
 			// Normal authentication method
 			auto postData = appender!(string)();

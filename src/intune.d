@@ -2,8 +2,6 @@
 module intune;
 
 // What does this module require to function?
-import core.stdc.string : strcmp;
-import core.stdc.stdlib : malloc, free;
 import core.thread : Thread;
 import core.time : dur;
 import std.string : fromStringz, toStringz;
@@ -15,20 +13,37 @@ import std.format : format;
 
 // What 'onedrive' modules do we import?
 import log;
+import util : hasAccessTokenData, hasExpiresOn;
 
 extern(C):
-alias dbus_bool_t = int;
+alias dbus_bool_t = uint;
 
 struct DBusError {
-	char* name;
-	char* message;
-	uint[8] dummy;
-	void* padding;
+	const(char)* name;
+	const(char)* message;
+	uint dummy; // Native unsigned int bitfield storage
+	void* padding1;
 }
 
 struct DBusConnection;
 struct DBusMessage;
-struct DBusMessageIter;
+// Match the public libdbus iterator layout; its fields are private to libdbus.
+struct DBusMessageIter {
+	void* dummy1;
+	void* dummy2;
+	uint dummy3;
+	int dummy4;
+	int dummy5;
+	int dummy6;
+	int dummy7;
+	int dummy8;
+	int dummy9;
+	int dummy10;
+	int dummy11;
+	int pad1;
+	void* pad2;
+	void* pad3;
+}
 
 enum DBusBusType {
 	DBUS_BUS_SESSION = 0,
@@ -36,23 +51,21 @@ enum DBusBusType {
 
 void dbus_error_init(DBusError* error);
 void dbus_error_free(DBusError* error);
-int dbus_error_is_set(DBusError* error);
+dbus_bool_t dbus_error_is_set(const(DBusError)* error);
 DBusConnection* dbus_bus_get(DBusBusType type, DBusError* error);
 dbus_bool_t dbus_bus_name_has_owner(DBusConnection* conn, const char* name, DBusError* error);
 dbus_bool_t dbus_bus_start_service_by_name(DBusConnection* conn, const char* name, uint flags, uint* result, DBusError* error);
 DBusMessage* dbus_message_new_method_call(const char* dest, const char* path, const char* iface, const char* method);
-dbus_bool_t dbus_connection_send(DBusConnection* conn, DBusMessage* msg, void* client_serial);
-void dbus_connection_flush(DBusConnection* conn);
+void dbus_connection_unref(DBusConnection* conn);
 DBusMessage* dbus_connection_send_with_reply_and_block(DBusConnection* conn, DBusMessage* msg, int timeout_ms, DBusError* error);
 void dbus_message_unref(DBusMessage* msg);
-dbus_bool_t dbus_message_iter_init_append(DBusMessage* msg, DBusMessageIter* iter);
+void dbus_message_iter_init_append(DBusMessage* msg, DBusMessageIter* iter);
 dbus_bool_t dbus_message_iter_append_basic(DBusMessageIter* iter, int type, const void* value);
 dbus_bool_t dbus_message_iter_init(DBusMessage* msg, DBusMessageIter* iter);
-dbus_bool_t dbus_message_iter_get_arg_type(DBusMessageIter* iter);
+int dbus_message_iter_get_arg_type(DBusMessageIter* iter);
 void dbus_message_iter_get_basic(DBusMessageIter* iter, void* value);
 
 enum DBUS_TYPE_STRING = 115;
-enum DBUS_MESSAGE_ITER_SIZE = 128;
 
 enum BROKER_BUS_NAME = "com.microsoft.identity.broker1";
 enum BROKER_OBJECT_PATH = "/com/microsoft/identity/broker1";
@@ -79,10 +92,13 @@ bool check_intune_broker_available() {
 	version (linux) {
 		DBusError err;
 		dbus_error_init(&err);
+		scope(exit) dbus_error_free(&err);
 
 		DBusConnection* conn = dbus_bus_get(DBusBusType.DBUS_BUS_SESSION, &err);
+		scope(exit) {
+			if (conn !is null) dbus_connection_unref(conn);
+		}
 		if (dbus_error_is_set(&err)) {
-			dbus_error_free(&err);
 			return false;
 		}
 
@@ -92,7 +108,6 @@ bool check_intune_broker_available() {
 
 		dbus_bool_t hasOwner = dbus_bus_name_has_owner(conn, BROKER_BUS_NAME, &err);
 		if (dbus_error_is_set(&err)) {
-			dbus_error_free(&err);
 			return false;
 		}
 
@@ -108,10 +123,13 @@ bool activate_intune_broker() {
 	version (linux) {
 		DBusError err;
 		dbus_error_init(&err);
+		scope(exit) dbus_error_free(&err);
 
 		DBusConnection* conn = dbus_bus_get(DBusBusType.DBUS_BUS_SESSION, &err);
+		scope(exit) {
+			if (conn !is null) dbus_connection_unref(conn);
+		}
 		if (dbus_error_is_set(&err)) {
-			dbus_error_free(&err);
 			return false;
 		}
 		if (conn is null) {
@@ -124,7 +142,6 @@ bool activate_intune_broker() {
 			if (debugLogging) {
 				addLogEntry("Unable to activate Microsoft Identity Broker via D-Bus: " ~ fromStringz(err.message).idup, ["debug"]);
 			}
-			dbus_error_free(&err);
 			return false;
 		}
 
@@ -159,8 +176,8 @@ bool wait_for_broker(int timeoutSeconds = 10) {
 
 string build_generic_client_request(string clientId) {
 	return format(`{
-  "clientId": "%s"
-}`, clientId);
+  "clientId": %s
+}`, JSONValue(clientId).toString());
 }
 
 string extract_username_from_account_json(string accountJson) {
@@ -197,16 +214,16 @@ string extract_username_from_account_json(string accountJson) {
 string build_interactive_auth_request(string clientId, string redirectURI, string authority) {
 	return format(`{
   "authParameters": {
-	"clientId": "%s",
-	"redirectUri": "%s",
-	"authority": "%s",
+	"clientId": %s,
+	"redirectUri": %s,
+	"authority": %s,
 	"requestedScopes": [
 	  "Files.ReadWrite",
 	  "Files.ReadWrite.All",
 	  "Sites.ReadWrite.All"
 	]
   }
-}`, clientId, redirectURI, authority);
+}`, JSONValue(clientId).toString(), JSONValue(redirectURI).toString(), JSONValue(authority).toString());
 }
 
 string build_silent_auth_request(string accountJson, string clientId, string redirectURI, string authority) {
@@ -214,9 +231,9 @@ string build_silent_auth_request(string accountJson, string clientId, string red
 
 	string requestJson = format(`{
   "authParameters": {
-	"clientId": "%s",
-	"redirectUri": "%s",
-	"authority": "%s",
+	"clientId": %s,
+	"redirectUri": %s,
+	"authority": %s,
 	"authorizationType": %s,
 	"requestedScopes": [
 	  "Files.ReadWrite",
@@ -225,20 +242,24 @@ string build_silent_auth_request(string accountJson, string clientId, string red
 	],
 	"additionalQueryParametersForAuthorization": {},
 	"uxContextHandle": -1`,
-		clientId,
-		redirectURI,
-		authority,
+		JSONValue(clientId).toString(),
+		JSONValue(redirectURI).toString(),
+		JSONValue(authority).toString(),
 		AUTHORIZATION_TYPE_CACHED_REFRESH_TOKEN
 	);
 
 	if (!accountJson.empty) {
+		JSONValue account;
+		if (!try_parse_json_response(accountJson, account) || account.type != JSONType.object) {
+			return "";
+		}
 		requestJson ~= `,
-	"account": ` ~ accountJson;
+	"account": ` ~ account.toString();
 	}
 
 	if (!username.empty) {
 		requestJson ~= format(`,
-	"username": "%s"`, username);
+	"username": %s`, JSONValue(username).toString());
 	}
 
 	requestJson ~= `
@@ -267,7 +288,7 @@ bool broker_token_response_has_error(JSONValue brokerTokenResponse) {
 }
 
 // Validate that the broker token response contains the elements required by the wider auth flow.
-// This intentionally checks for multiple possible key names because broker payload naming may vary.
+// Match the token and expiry fields consumed by the Intune authentication flow.
 bool broker_token_response_has_required_auth_elements(JSONValue brokerTokenResponse) {
 	if (brokerTokenResponse.type != JSONType.object) {
 		return false;
@@ -275,11 +296,8 @@ bool broker_token_response_has_required_auth_elements(JSONValue brokerTokenRespo
 
 	auto obj = brokerTokenResponse.object;
 
-	bool hasAccessToken =
-		(("accessToken" in obj) !is null) && obj["accessToken"].type == JSONType.string && !obj["accessToken"].str.empty;
-
-	bool hasExpiry =
-		(("expiresOn" in obj) !is null) || (("expires_on" in obj) !is null) || (("expiresIn" in obj) !is null) || (("expires_in" in obj) !is null);
+	bool hasAccessToken = hasAccessTokenData(brokerTokenResponse);
+	bool hasExpiry = hasExpiresOn(brokerTokenResponse);
 
 	bool hasEmbeddedAccount =
 		(("account" in obj) !is null) && obj["account"].type == JSONType.object;
@@ -297,12 +315,15 @@ BrokerCallResult call_broker_method(string methodName, string requestJson, int t
 	version (linux) {
 		DBusError err;
 		dbus_error_init(&err);
+		scope(exit) dbus_error_free(&err);
 
 		DBusConnection* conn = dbus_bus_get(DBusBusType.DBUS_BUS_SESSION, &err);
+		scope(exit) {
+			if (conn !is null) dbus_connection_unref(conn);
+		}
 		if (dbus_error_is_set(&err) || conn is null) {
 			if (dbus_error_is_set(&err)) {
 				addLogEntry("Failed to connect to D-Bus session bus for Intune broker method: " ~ methodName);
-				dbus_error_free(&err);
 			}
 			return result;
 		}
@@ -318,69 +339,51 @@ BrokerCallResult call_broker_method(string methodName, string requestJson, int t
 			return result;
 		}
 
+		scope(exit) dbus_message_unref(msg);
+
 		string correlationId = randomUUID().toString();
 
 		if (debugLogging) {
-			addLogEntry(methodName ~ " request JSON: " ~ requestJson, ["debug"]);
+			addLogEntry(methodName ~ " request JSON length: " ~ to!string(requestJson.length), ["debug"]);
 		}
 
-		DBusMessageIter* args = cast(DBusMessageIter*) malloc(DBUS_MESSAGE_ITER_SIZE);
-		if (args is null) {
-			dbus_message_unref(msg);
-			addLogEntry("Failed to allocate D-Bus argument iterator for Intune broker method: " ~ methodName);
-			return result;
-		}
-
-		if (!dbus_message_iter_init_append(msg, args)) {
-			dbus_message_unref(msg);
-			free(args);
-			addLogEntry("Failed to initialise D-Bus argument iterator for Intune broker method: " ~ methodName);
-			return result;
-		}
+		DBusMessageIter args;
+		dbus_message_iter_init_append(msg, &args);
 
 		const(char)* protocol = toStringz(BROKER_PROTOCOL_VERSION);
 		const(char)* corrId = toStringz(correlationId);
 		const(char)* reqJson = toStringz(requestJson);
 
-		dbus_message_iter_append_basic(args, DBUS_TYPE_STRING, &protocol);
-		dbus_message_iter_append_basic(args, DBUS_TYPE_STRING, &corrId);
-		dbus_message_iter_append_basic(args, DBUS_TYPE_STRING, &reqJson);
-		free(args);
+		if (!dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &protocol) ||
+			!dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &corrId) ||
+			!dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &reqJson)) {
+			addLogEntry("Failed to append D-Bus arguments for Intune broker method: " ~ methodName);
+			return result;
+		}
 
 		DBusMessage* reply = dbus_connection_send_with_reply_and_block(conn, msg, timeoutMs, &err);
-		dbus_message_unref(msg);
+		scope(exit) {
+			if (reply !is null) dbus_message_unref(reply);
+		}
 
 		if (dbus_error_is_set(&err) || reply is null) {
 			addLogEntry("Broker method call failed: " ~ methodName);
-			if (dbus_error_is_set(&err)) {
-				dbus_error_free(&err);
-			}
 			return result;
 		}
 
-		DBusMessageIter* iter = cast(DBusMessageIter*) malloc(DBUS_MESSAGE_ITER_SIZE);
-		if (iter is null) {
-			dbus_message_unref(reply);
-			addLogEntry("Failed to allocate D-Bus reply iterator for Intune broker method: " ~ methodName);
-			return result;
-		}
-
-		if (!dbus_message_iter_init(reply, iter)) {
-			dbus_message_unref(reply);
-			free(iter);
+		DBusMessageIter iter;
+		if (!dbus_message_iter_init(reply, &iter)) {
 			addLogEntry("Failed to initialise D-Bus reply iterator for Intune broker method: " ~ methodName);
 			return result;
 		}
 
-		if (dbus_message_iter_get_arg_type(iter) != DBUS_TYPE_STRING) {
-			dbus_message_unref(reply);
-			free(iter);
+		if (dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING) {
 			addLogEntry("Unexpected D-Bus reply argument type for Intune broker method: " ~ methodName);
 			return result;
 		}
 
-		char* responseStr = null;
-		dbus_message_iter_get_basic(iter, &responseStr);
+		const(char)* responseStr = null;
+		dbus_message_iter_get_basic(&iter, &responseStr);
 
 		// Copy the returned string before unreferencing the reply message
 		string jsonResponse;
@@ -390,15 +393,11 @@ BrokerCallResult call_broker_method(string methodName, string requestJson, int t
 			jsonResponse = "";
 		}
 
-		dbus_message_unref(reply);
-		free(iter);
-
 		result.callSucceeded = true;
 		result.rawResponse = jsonResponse;
 
 		if (debugLogging) {
 			addLogEntry(methodName ~ " raw response length: " ~ to!string(jsonResponse.length), ["debug"]);
-			addLogEntry(methodName ~ " raw response: " ~ jsonResponse, ["debug"]);
 		}
 
 		JSONValue parsed;
@@ -465,7 +464,7 @@ string get_first_broker_account_json(string clientId) {
 	}
 
 	auto accountsArray = obj["accounts"].array;
-	if (accountsArray.length == 0) {
+	if (accountsArray.length == 0 || accountsArray[0].type != JSONType.object) {
 		return "";
 	}
 
@@ -478,9 +477,14 @@ AuthResult acquire_token_silently(string accountJson, string clientId, string re
 	AuthResult result;
 
 	version (linux) {
+		string requestJson = build_silent_auth_request(accountJson, clientId, redirectURI, authority);
+		if (requestJson.empty) {
+			addLogEntry("Invalid cached Intune account JSON for silent authentication");
+			return result;
+		}
 		BrokerCallResult brokerResult = call_broker_method(
 			"acquireTokenSilently",
-			build_silent_auth_request(accountJson, clientId, redirectURI, authority),
+			requestJson,
 			10000
 		);
 
@@ -528,7 +532,6 @@ AuthResult acquire_token_interactive(string clientId, string redirectURI = DEFAU
 		if (!brokerAccountJson.empty) {
 			if (debugLogging) {
 				addLogEntry("Broker returned at least one cached account; attempting silent auth first", ["debug"]);
-				addLogEntry("Broker cached account JSON: " ~ brokerAccountJson, ["debug"]);
 			}
 
 			AuthResult silentResult = acquire_token_silently(brokerAccountJson, clientId, redirectURI, authority);
