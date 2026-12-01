@@ -909,10 +909,11 @@ The key fields are:
 |---|---|
 | `schema_version` | Version of the JSON status schema. Consumers should use this when validating compatibility. |
 | `pid` / `instance_id` | Identity of the monitor process instance that owns the status document. |
-| `account.*` | Account type and the drive owner's display name/email when Microsoft includes them in the default drive response. These values may be empty. |
+| `account.type` | Account type from the default drive response, or `documentLibrary` when a configured library is used without a usable default-drive response. |
+| `account.display_name` / `account.email` | The drive owner's display name/email when Microsoft includes them in the default drive response; otherwise empty strings. |
 | `storage.local.sync_dir` | Configured local synchronisation directory; consumers can use it to inspect the containing filesystem. |
 | `storage.cloud.quota_restricted` | Whether quota details are unavailable or restricted for the selected drive. |
-| `storage.cloud.remaining_bytes` | Last remaining-quota value already cached by the monitor. It is not refreshed solely to publish status. |
+| `storage.cloud.remaining_bytes` | Remaining quota cached by the monitor. It starts from the last online quota response and is reduced by successful uploads performed by this client; it is not refreshed solely to publish status and may be stale after external changes. `quotaUsed` and `quotaTotal` are omitted because they are not adjusted alongside this cached remaining value. |
 | `mode` | Relevant operating-mode values, including `download_only`, `upload_only` and the scheduled monitor interval. |
 | `process.state` | Current monitor runtime state. During active reconciliation this is `syncing`; after a successful completed cycle this is `idle`; a non-successful completed cycle is represented as `degraded`. |
 | `process.monitor_loop` | Current scheduled monitor-loop number. |

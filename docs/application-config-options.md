@@ -800,7 +800,7 @@ For the default configuration this is normally:
 ~/.config/onedrive/monitor-status.json
 ```
 
-The status document contains operational state already known by the running client, including the process/instance identity, configured monitor interval, current monitor state, monitor loop count, whether an initial successful synchronisation has completed, the most recent monitor-cycle result, transfer-failure counts, Microsoft OneDrive reachability and the current system-time validation state. It also publishes the linked account name/email and account type when available, the configured `sync_dir`, and cached remaining cloud quota for the selected drive.
+The status document contains operational state already known by the running client, including the process/instance identity, configured monitor interval, current monitor state, monitor loop count, whether an initial successful synchronisation has completed, the most recent monitor-cycle result, transfer-failure counts, Microsoft OneDrive reachability and the current system-time validation state. It also publishes the account type and the owner name/email returned with the default drive details when available, the configured `sync_dir`, and cached remaining cloud quota for the selected drive. Missing owner values are empty strings.
 
 > [!IMPORTANT]
 > `monitor-status.json` is an operational runtime-status interface. It does **not** perform an additional Microsoft Graph query, database reconciliation or filesystem scan, and it does not replace `--display-sync-status`. Use `--display-sync-status` when you need a point-in-time assessment of whether the local and remote data states are converged. Its account identity and local path fields are protected by the status file's restrictive permissions.

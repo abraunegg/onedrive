@@ -181,8 +181,9 @@ When `monitor_status` is enabled (the default), `--monitor` also publishes a sma
 The published values are snapshots of state the process already owns, including:
 
 * the process PID and per-start `instance_id`;
-* account type and owner name/email returned with the default drive details, when present;
-* the configured synchronisation directory and the latest cached remaining quota for the selected drive;
+* account type from the default drive response, or `documentLibrary` when a configured library is used without a usable default-drive response;
+* owner name/email from the default drive response when present, otherwise empty strings;
+* the configured synchronisation directory and cached remaining quota for the selected drive;
 * the current monitor runtime state and scheduled loop number;
 * process runtime and cycle timestamps;
 * whether the current process instance has completed at least one successful monitor synchronisation cycle;
@@ -192,7 +193,7 @@ The published values are snapshots of state the process already owns, including:
 * current known Microsoft OneDrive reachability; and
 * the canonical system-time validation state already maintained by the application.
 
-Publishing this document does not perform additional Microsoft Graph requests, database queries, filesystem scans or reconciliation work. The normal monitor path snapshots the state at cycle boundaries before per-cycle failure arrays are cleared.
+Publishing this document does not perform additional Microsoft Graph requests, database queries, filesystem scans or reconciliation work. The normal monitor path snapshots the state at cycle boundaries before per-cycle failure arrays are cleared. The quota value starts with the last online quota response and is reduced by successful uploads performed by this client. It is not refreshed solely for status publication and can become stale after changes made by another client. The interface omits `quotaUsed` and `quotaTotal` because those values remain from the last online response while `quotaRemaining` is adjusted locally.
 
 
 The file is written through a temporary file followed by atomic rename, with restrictive permissions because it can contain account identity and a local path. A normal monitor start replaces any stale previous instance state with a new `instance_id` and `initial_successful_sync_completed = false`. A successful cycle advances the readiness/success fields. An orderly shutdown removes the status file; abnormal termination can leave the last snapshot behind.
