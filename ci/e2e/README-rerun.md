@@ -146,3 +146,139 @@ suite fails. If a refresh token or symbolic link is found in the artifact tree,
 the upload is blocked; the workflow also explicitly excludes `refresh_token`
 filenames as a separate safeguard. Do not add a test that writes authentication
 files under the published logs/state directories.
+
+## Issue #3970 — upload-only local filesystem immutability (Phase A)
+
+**This test uplift intentionally precedes the application fix.** The existing
+`master` client is expected to fail some of these assertions. A red outcome
+with a local `safeBackup` in the differences file is evidence of the bug, not a
+reason to relax the testcase. Do not run the five-hour suite to establish this.
+
+The existing TC0068 (tracked conflict) and TC0070 (untracked collision) retain
+their real TXT/XLSX/PDF/PNG/JPEG fixtures and independent download-only remote
+verification. Their old requirement for exactly one local and remote
+`safeBackup` has been replaced by **zero local payload changes** and **zero
+remote safeBackup files**. An unchanged second upload-only run is attempted
+only if the first pass has not already demonstrated a mutation. TC0008,
+TC0009 and TC0029 also enforce complete local-tree immutability, retaining
+their existing upload/timestamp/remote-verification assertions.
+
+The test-root snapshot is in `framework.manifest.snapshot_tree` (alongside the
+harness's existing path manifests), capturing relative paths including the
+sync-root itself; file types, SHA-256, sizes, mtime_ns, ctime_ns, permissions,
+and symlink targets. It intentionally excludes atime because reading files to
+hash them can update atime. Evidence is written under the testcase's
+`state` directory, not inside the synchronised tree or a credential directory.
+This comparison observes **net state**; it does not claim to detect transient
+create-and-delete activity that leaves no observable difference.
+
+TC0092 adds a lightweight 8-way matrix for previously **untracked** online-name
+collisions. All options are set through valid config-file keys and every test
+uses `--upload-only`, never source-removal options:
+
+| Scenario | local_first | disable_upload_validation | bypass_data_preservation |
+| --- | --- | --- | --- |
+| UP-0001 | false | false | false |
+| UP-0002 | false | false | true |
+| UP-0003 | false | true | false |
+| UP-0004 | false | true | true |
+| UP-0005 | true | false | false |
+| UP-0006 | true | false | true |
+| UP-0007 | true | true | false |
+| UP-0008 | true | true | true |
+
+Each case includes an older local TXT conflict versus a newer online TXT,
+identical TXT, matching zero-byte TXT, a local-only upload and an online-only
+file. The client must not mutate the local tree. With `local_first=false`, the
+online conflicting bytes must remain authoritative. With `local_first=true`,
+the older local conflicting bytes must become authoritative **online**, without
+changing local files. A fresh, isolated download-only client verifies remote
+canonical bytes and absence of uploaded safeBackup files. Repeated sync runs
+catch non-converging state; the repeat is skipped on an already-red first pass.
+Remote fixtures are scoped using `--single-directory` to avoid touching unrelated
+online data.
+
+**Shortest red-baseline probe (before running the heavy-media cases):**
+
+```bash
+python3 -u ci/e2e/run.py --case-id 0092 \
+  --scenario 0092:UP-0001,UP-0003 \
+  --output-subdir issue3970-red-fast
+```
+
+These two older-local/newer-online untracked cases contrast ordinary upload
+validation with `disable_upload_validation=true`. If either detects a local
+mutation, retain its before/after JSON snapshots, differences and logs as the
+red-baseline evidence. There is no need to spend five hours reproducing it.
+
+**Recommended red-baseline run against unmodified `master`:**
+
+```bash
+python3 -u ci/e2e/run.py --case-id 0068,0070,0092 \
+  --scenario 0092:UP-0001,UP-0003,UP-0005,UP-0007 \
+  --output-subdir issue3970-red-baseline
+```
+
+**After fixing the client, targeted green-gate run:**
+
+```bash
+python3 -u ci/e2e/run.py --case-id 0008,0009,0023,0029,0068,0070,0092 \
+  --output-subdir issue3970-targeted
+```
+
+The `--scenario` filter is applied to TC0092 only. TC0023 remains the normal
+bidirectional `bypass_data_preservation=true` regression: it intentionally
+allows the local canonical file to be replaced **without** safeBackup. TC0010
+and TC0055 explicitly request source removal and therefore are not subject to
+the ordinary upload-only immutability contract.
+
+All TC0092 scenario outcomes are exported as `executed_scenario_ids` and
+`failed_scenario_ids` so the existing targeted debug-rerun mechanism can narrow
+retries to the failures. Be careful to distinguish **PASS** from **PASS WITH
+RECOVERY** as with every other E2E gate.
+
+## Issue #3990 — Shared Folder owner-path name-collision regression
+
+`SFPTC0004` (Personal) and `BSFTC0008` (Business) exercise the actual
+owner-side name collision reported in #3990. Business runs both the
+SharePoint-backed (`SP-0000`–`SP-0010`) and user-owned (`UO-0000`–`UO-0010`)
+backends; Personal runs `SL-0000`–`SL-0010`. The test discovers and validates
+the **Graph owner root name and item ID**. The collision branches use the
+*shortcut name searched by the historical bug*; deeper branches also use the
+actual owner name. A SharePoint-backed shortcut may point to a drive root named
+`root`, whereas a user-owned shortcut can have a different local display name.
+
+Each backend creates a unique `ZZ_E2E_...` directory **only** beneath its
+existing Shared Folder fixture parent. It uploads five test-owned files under
+both exact-name and prefix-name collision branches (including nested repeats)
+and a non-colliding control. A separate download-only client verifies the
+initial remote upload; another client changes online eTags/content. The
+already-synchronised client must reconcile those changes without moving a file
+outside the shortcut. Only after download-only path checks pass is normal
+bidirectional no-op reconciliation permitted. Fresh Graph downloads and item
+IDs guard against deletion/recreation and remote reuploads.
+
+The 11 permutations per backend cover no `sync_list`, whole-share inclusion,
+deep subtree and exact-file inclusion, exclusion-first literal rules,
+wildcard/globbing selection, wildcard exclusion, and multiple shortcuts.
+**Each filtered client also receives an actual online change after its
+initial resync**; merely passing an initial download is insufficient.
+
+The immutable fixture is never renamed, overwritten, or deleted. Cleanup is
+limited to the exact reserved testcase directory, and is attempted only after
+all content, item-identity, and path-safety assertions succeed; an unsafe
+failure deliberately leaves that owned subtree for manual inspection and
+reports its path in the testcase metadata. Logs and manifests are written to
+`ci/e2e/out` without writing refresh tokens there. Both tests must pass on
+primary execution before #3991 is ready for reporter validation.
+
+The new cases are registered in `run_personal_shared_folders.py` and
+`run_business_shared_folders.py`. Targeted runs use the existing case filter:
+
+```bash
+python3 -u ci/e2e/run_personal_shared_folders.py --case-id sfptc0004
+python3 -u ci/e2e/run_business_shared_folders.py --case-id bsftc0008
+```
+
+Use `E2E_SELECTED_SCENARIOS_JSON` for the existing scenario-filter mechanism,
+e.g. `{"sfptc0004":["SL-0003","SL-0004"],"bsftc0008":["SP-0003","UO-0004"]}`.
