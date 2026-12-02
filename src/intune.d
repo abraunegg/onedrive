@@ -2,6 +2,7 @@
 module intune;
 
 // What does this module require to function?
+import core.stdc.string : strcmp;
 import core.thread : Thread;
 import core.time : dur;
 import std.string : fromStringz, toStringz;
@@ -56,6 +57,8 @@ DBusConnection* dbus_bus_get(DBusBusType type, DBusError* error);
 dbus_bool_t dbus_bus_name_has_owner(DBusConnection* conn, const char* name, DBusError* error);
 dbus_bool_t dbus_bus_start_service_by_name(DBusConnection* conn, const char* name, uint flags, uint* result, DBusError* error);
 DBusMessage* dbus_message_new_method_call(const char* dest, const char* path, const char* iface, const char* method);
+dbus_bool_t dbus_connection_send(DBusConnection* conn, DBusMessage* msg, uint* client_serial);
+void dbus_connection_flush(DBusConnection* conn);
 void dbus_connection_unref(DBusConnection* conn);
 DBusMessage* dbus_connection_send_with_reply_and_block(DBusConnection* conn, DBusMessage* msg, int timeout_ms, DBusError* error);
 void dbus_message_unref(DBusMessage* msg);
@@ -176,8 +179,8 @@ bool wait_for_broker(int timeoutSeconds = 10) {
 
 string build_generic_client_request(string clientId) {
 	return format(`{
-  "clientId": %s
-}`, JSONValue(clientId).toString());
+  "clientId": "%s"
+}`, clientId);
 }
 
 string extract_username_from_account_json(string accountJson) {
@@ -214,16 +217,16 @@ string extract_username_from_account_json(string accountJson) {
 string build_interactive_auth_request(string clientId, string redirectURI, string authority) {
 	return format(`{
   "authParameters": {
-	"clientId": %s,
-	"redirectUri": %s,
-	"authority": %s,
+	"clientId": "%s",
+	"redirectUri": "%s",
+	"authority": "%s",
 	"requestedScopes": [
 	  "Files.ReadWrite",
 	  "Files.ReadWrite.All",
 	  "Sites.ReadWrite.All"
 	]
   }
-}`, JSONValue(clientId).toString(), JSONValue(redirectURI).toString(), JSONValue(authority).toString());
+}`, clientId, redirectURI, authority);
 }
 
 string build_silent_auth_request(string accountJson, string clientId, string redirectURI, string authority) {
@@ -231,9 +234,9 @@ string build_silent_auth_request(string accountJson, string clientId, string red
 
 	string requestJson = format(`{
   "authParameters": {
-	"clientId": %s,
-	"redirectUri": %s,
-	"authority": %s,
+	"clientId": "%s",
+	"redirectUri": "%s",
+	"authority": "%s",
 	"authorizationType": %s,
 	"requestedScopes": [
 	  "Files.ReadWrite",
@@ -242,24 +245,20 @@ string build_silent_auth_request(string accountJson, string clientId, string red
 	],
 	"additionalQueryParametersForAuthorization": {},
 	"uxContextHandle": -1`,
-		JSONValue(clientId).toString(),
-		JSONValue(redirectURI).toString(),
-		JSONValue(authority).toString(),
+		clientId,
+		redirectURI,
+		authority,
 		AUTHORIZATION_TYPE_CACHED_REFRESH_TOKEN
 	);
 
 	if (!accountJson.empty) {
-		JSONValue account;
-		if (!try_parse_json_response(accountJson, account) || account.type != JSONType.object) {
-			return "";
-		}
 		requestJson ~= `,
-	"account": ` ~ account.toString();
+	"account": ` ~ accountJson;
 	}
 
 	if (!username.empty) {
 		requestJson ~= format(`,
-	"username": %s`, JSONValue(username).toString());
+	"username": "%s"`, username);
 	}
 
 	requestJson ~= `
@@ -288,7 +287,7 @@ bool broker_token_response_has_error(JSONValue brokerTokenResponse) {
 }
 
 // Validate that the broker token response contains the elements required by the wider auth flow.
-// Match the token and expiry fields consumed by the Intune authentication flow.
+// Validate the token and expiry fields consumed by the existing authentication flow.
 bool broker_token_response_has_required_auth_elements(JSONValue brokerTokenResponse) {
 	if (brokerTokenResponse.type != JSONType.object) {
 		return false;
@@ -367,7 +366,8 @@ BrokerCallResult call_broker_method(string methodName, string requestJson, int t
 		}
 
 		if (dbus_error_is_set(&err) || reply is null) {
-			addLogEntry("Broker method call failed: " ~ methodName);
+			addLogEntry("Broker method call failed: " ~ methodName ~
+				(err.name !is null ? " (" ~ fromStringz(err.name).idup ~ ")" : ""));
 			return result;
 		}
 
@@ -477,14 +477,9 @@ AuthResult acquire_token_silently(string accountJson, string clientId, string re
 	AuthResult result;
 
 	version (linux) {
-		string requestJson = build_silent_auth_request(accountJson, clientId, redirectURI, authority);
-		if (requestJson.empty) {
-			addLogEntry("Invalid cached Intune account JSON for silent authentication");
-			return result;
-		}
 		BrokerCallResult brokerResult = call_broker_method(
 			"acquireTokenSilently",
-			requestJson,
+			build_silent_auth_request(accountJson, clientId, redirectURI, authority),
 			10000
 		);
 
