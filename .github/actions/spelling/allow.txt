@@ -57,6 +57,7 @@ beffdb
 bhref
 bindir
 bir
+bitfield
 blargh
 bools
 bpozdena

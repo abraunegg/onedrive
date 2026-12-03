@@ -666,6 +666,10 @@ class OneDriveApi {
 						addLogEntry("The 'intune_account' file exists but is empty: " ~ appConfig.intuneAccountDetailsFilePath);
 						// No .. remove the file and perform the interactive authentication
 						safeRemove(appConfig.intuneAccountDetailsFilePath);
+						if (exists(appConfig.intuneAccountDetailsFilePath)) {
+							addLogEntry("Unable to remove the invalid 'intune_account' file: " ~ appConfig.intuneAccountDetailsFilePath);
+							return false;
+						}
 						// Attempt interactive authentication
 						return authorise();
 					} else {
@@ -705,9 +709,12 @@ class OneDriveApi {
 						} else {
 							// No .. remove the file and perform the interactive authentication
 							safeRemove(appConfig.intuneAccountDetailsFilePath);
+							if (exists(appConfig.intuneAccountDetailsFilePath)) {
+								addLogEntry("Unable to remove the invalid 'intune_account' file: " ~ appConfig.intuneAccountDetailsFilePath);
+								return false;
+							}
 							// Attempt interactive authentication
-							authorise();
-							return true;
+							return authorise();
 						}
 					}
 				} catch (FileException exception) {
@@ -1070,7 +1077,9 @@ class OneDriveApi {
 		// If requested, always refresh account details from the live broker state
 		if (!forceBrokerRefresh) {
 			// If we already have valid cached account details in memory, reuse them
-			if (!appConfig.intuneAccountDetails.empty) {
+			JSONValue cachedAccount;
+			if (!appConfig.intuneAccountDetails.empty &&
+				try_parse_json_response(appConfig.intuneAccountDetails, cachedAccount) && cachedAccount.type == JSONType.object) {
 				return appConfig.intuneAccountDetails;
 			}
 		}
@@ -1114,7 +1123,7 @@ class OneDriveApi {
 
 		// In order to support silent renewal of the access token, store the Intune account data.
 		// Broker 3.0.1 interactive responses may not embed an "account" object, so recover it from the broker if needed.
-		if (("account" in intuneBrokerJSONData.object) !is null) {
+		if (("account" in intuneBrokerJSONData.object) !is null && intuneBrokerJSONData["account"].type == JSONType.object) {
 			appConfig.intuneAccountDetails = to!string(intuneBrokerJSONData["account"]);
 			if (debugLogging) {
 				addLogEntry("Using embedded Intune account details from brokerTokenResponse", ["debug"]);
