@@ -648,12 +648,12 @@ class OneDriveApi {
 						return true;
 					} else {
 						// no ... expected values not available
-						addLogEntry("Required JSON elements are not present in the Intune JSON response");
+						addLogEntry("Required JSON elements are not present in the broker JSON response");
 						return false;
 					}
 				} else {
 					// Not a valid JSON response
-					addLogEntry("Invalid JSON Intune JSON response when attempting access authentication");
+					addLogEntry("Invalid broker JSON response when attempting access authentication");
 					return false;
 				}
 			} else {
@@ -690,7 +690,7 @@ class OneDriveApi {
 							} else {
 								// Broker 3.x can return an error payload for silent auth even when account details are valid.
 								// Fall back to the interactive broker flow rather than hard failing.
-								if (debugLogging) {addLogEntry("Cached Intune silent authentication failed or returned an incomplete broker token response - falling back to interactive Intune authentication", ["debug"]);}
+								if (debugLogging) {addLogEntry("Cached SSO silent authentication failed or returned an incomplete broker token response - falling back to interactive SSO authentication", ["debug"]);}
 								auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
 								JSONValue interactiveBrokerJSONData = interactiveAuthResult.brokerTokenResponse;
 								if ((interactiveBrokerJSONData.type() == JSONType.object)) {
@@ -698,11 +698,11 @@ class OneDriveApi {
 										processIntuneResponse(interactiveBrokerJSONData);
 										return true;
 									} else {
-										addLogEntry("Required JSON elements are not present in the Intune JSON response");
+										addLogEntry("Required JSON elements are not present in the broker JSON response");
 										return false;
 									}
 								} else {
-									addLogEntry("Invalid JSON Intune JSON response when attempting fallback interactive authentication");
+									addLogEntry("Invalid broker JSON response when attempting fallback interactive authentication");
 									return false;
 								}
 							}
@@ -1089,9 +1089,9 @@ class OneDriveApi {
 		if (!recoveredAccountJson.empty) {
 			if (debugLogging) {
 				if (forceBrokerRefresh) {
-					addLogEntry("Refreshed Intune account details from Microsoft Identity Broker", ["debug"]);
+					addLogEntry("Refreshed broker account details from identity broker", ["debug"]);
 				} else {
-					addLogEntry("Recovered Intune account details from Microsoft Identity Broker", ["debug"]);
+					addLogEntry("Recovered broker account details from identity broker", ["debug"]);
 				}
 			}
 			appConfig.intuneAccountDetails = recoveredAccountJson;
@@ -1113,7 +1113,7 @@ class OneDriveApi {
 
 		// Store in appConfig (to match standard flow)
 		appConfig.accessTokenExpiration = expiryTime;
-		addLogEntry("Intune access token expires at: " ~ to!string(appConfig.accessTokenExpiration));
+		addLogEntry("SSO access token expires at: " ~ to!string(appConfig.accessTokenExpiration));
 
 		// Configure the 'accessToken' based on Intune response
 		appConfig.accessToken = "bearer " ~ strip(intuneBrokerJSONData["accessToken"].str);
@@ -1126,18 +1126,18 @@ class OneDriveApi {
 		if (("account" in intuneBrokerJSONData.object) !is null && intuneBrokerJSONData["account"].type == JSONType.object) {
 			appConfig.intuneAccountDetails = to!string(intuneBrokerJSONData["account"]);
 			if (debugLogging) {
-				addLogEntry("Using embedded Intune account details from brokerTokenResponse", ["debug"]);
+				addLogEntry("Using embedded broker account details from brokerTokenResponse", ["debug"]);
 			}
 		} else {
 			if (debugLogging) {
-				addLogEntry("No embedded Intune account details present in brokerTokenResponse - recovering from Microsoft Identity Broker", ["debug"]);
+				addLogEntry("No embedded broker account details present in brokerTokenResponse - recovering from identity broker", ["debug"]);
 			}
 			appConfig.intuneAccountDetails = recoverIntuneAccountDataFromBroker(true);
 		}
 
 		// If we still do not have account details, do not write an empty file
 		if (appConfig.intuneAccountDetails.empty) {
-			addLogEntry("Unable to recover Intune account details required for future silent authentication");
+			addLogEntry("Unable to recover broker account details required for future silent authentication");
 			return;
 		}
 
@@ -2189,22 +2189,22 @@ class OneDriveApi {
 					processIntuneResponse(intuneBrokerJSONData);
 				} else {
 					// Broker 3.x can return an error payload for silent renewal; fall back to interactive broker auth.
-					if (debugLogging) {addLogEntry("Silent Intune access token renewal failed or returned an incomplete broker token response - falling back to interactive Intune authentication", ["debug"]);}
+					if (debugLogging) {addLogEntry("Silent SSO access token renewal failed or returned an incomplete broker token response - falling back to interactive SSO authentication", ["debug"]);}
 					auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
 					JSONValue interactiveBrokerJSONData = interactiveAuthResult.brokerTokenResponse;
 					if ((interactiveBrokerJSONData.type() == JSONType.object)) {
 						if ((hasAccessTokenData(interactiveBrokerJSONData)) && (hasUsableIntuneAccountData(interactiveBrokerJSONData)) && (hasExpiresOn(interactiveBrokerJSONData))) {
 							processIntuneResponse(interactiveBrokerJSONData);
 						} else {
-							addLogEntry("Required Intune JSON elements are not present in the Intune JSON response");
+							addLogEntry("Required JSON elements are not present in the broker JSON response");
 						}
 					} else {
-						addLogEntry("Invalid Intune JSON response when attempting fallback interactive access token renewal");
+						addLogEntry("Invalid broker JSON response when attempting fallback interactive access token renewal");
 					}
 				}
 			} else {
 				// Not a valid JSON response
-				addLogEntry("Invalid Intune JSON response when attempting access token renewal");
+				addLogEntry("Invalid broker JSON response when attempting access token renewal");
 			}
 		} else {
 			// Normal authentication method

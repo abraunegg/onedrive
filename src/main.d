@@ -545,15 +545,15 @@ int main(string[] cliArgs) {
 			if (!appConfig.getValueBool("logout")) {
 				// We are not performing a --logout
 				// The client is configured to use Intune SSO via Microsoft Identity Broker dbus session
-				addLogEntry("Client has been configured to use Intune SSO via Microsoft Identity Broker dbus session - checking usage criteria");
+				addLogEntry("Client has been configured to use Microsoft Entra ID SSO via a compatible D-Bus identity broker - checking usage criteria");
 				// We need to check that the available dbus is actually available
 				if(wait_for_broker()) {
 					// Usage criteria met, will attempt to use Intune SSO via dbus
-					addLogEntry("Intune SSO via Microsoft Identity Broker dbus session usage criteria met - will attempt to authenticate via Intune");
+					addLogEntry("Microsoft Entra ID SSO usage criteria met - will attempt to authenticate via the D-Bus identity broker");
 				} else {
 					// Microsoft Identity Broker dbus is not available
 					addLogEntry();
-					addLogEntry("Required Microsoft Identity Broker dbus capability not found - disabling authentication via Intune SSO");
+					addLogEntry("Required D-Bus identity broker capability not found - disabling Microsoft Entra ID SSO authentication");
 					addLogEntry();
 					appConfig.setValueBool("use_intune_sso" , false);
 				}
