@@ -143,7 +143,7 @@ bool activate_intune_broker() {
 		dbus_bool_t success = dbus_bus_start_service_by_name(conn, BROKER_BUS_NAME, 0, &result, &err);
 		if (dbus_error_is_set(&err)) {
 			if (debugLogging) {
-				addLogEntry("Unable to activate Microsoft Identity Broker via D-Bus: " ~ fromStringz(err.message).idup, ["debug"]);
+				addLogEntry("Unable to activate identity broker via D-Bus: " ~ fromStringz(err.message).idup, ["debug"]);
 			}
 			return false;
 		}
@@ -322,7 +322,7 @@ BrokerCallResult call_broker_method(string methodName, string requestJson, int t
 		}
 		if (dbus_error_is_set(&err) || conn is null) {
 			if (dbus_error_is_set(&err)) {
-				addLogEntry("Failed to connect to D-Bus session bus for Intune broker method: " ~ methodName);
+				addLogEntry("Failed to connect to D-Bus session bus for identity broker method: " ~ methodName);
 			}
 			return result;
 		}
@@ -334,7 +334,7 @@ BrokerCallResult call_broker_method(string methodName, string requestJson, int t
 			toStringz(methodName)
 		);
 		if (msg is null) {
-			addLogEntry("Failed to create D-Bus method call for Intune broker method: " ~ methodName);
+			addLogEntry("Failed to create D-Bus method call for identity broker method: " ~ methodName);
 			return result;
 		}
 
@@ -356,7 +356,7 @@ BrokerCallResult call_broker_method(string methodName, string requestJson, int t
 		if (!dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &protocol) ||
 			!dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &corrId) ||
 			!dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &reqJson)) {
-			addLogEntry("Failed to append D-Bus arguments for Intune broker method: " ~ methodName);
+			addLogEntry("Failed to append D-Bus arguments for identity broker method: " ~ methodName);
 			return result;
 		}
 
@@ -373,12 +373,12 @@ BrokerCallResult call_broker_method(string methodName, string requestJson, int t
 
 		DBusMessageIter iter;
 		if (!dbus_message_iter_init(reply, &iter)) {
-			addLogEntry("Failed to initialise D-Bus reply iterator for Intune broker method: " ~ methodName);
+			addLogEntry("Failed to initialise D-Bus reply iterator for identity broker method: " ~ methodName);
 			return result;
 		}
 
 		if (dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING) {
-			addLogEntry("Unexpected D-Bus reply argument type for Intune broker method: " ~ methodName);
+			addLogEntry("Unexpected D-Bus reply argument type for identity broker method: " ~ methodName);
 			return result;
 		}
 
@@ -488,7 +488,7 @@ AuthResult acquire_token_silently(string accountJson, string clientId, string re
 		}
 
 		if (!brokerResult.responseIsJson) {
-			addLogEntry("Failed to parse silent Intune JSON response");
+			addLogEntry("Failed to parse silent broker JSON response");
 			return result;
 		}
 
@@ -513,13 +513,13 @@ AuthResult acquire_token_interactive(string clientId, string redirectURI = DEFAU
 
 	version (linux) {
 		if (!wait_for_broker(10)) {
-			addLogEntry("Timed out waiting for Identity Broker to appear on D-Bus");
+			addLogEntry("Timed out waiting for identity broker to appear on D-Bus");
 			return result;
 		}
 
 		string brokerVersion = get_linux_broker_version(clientId);
 		if (!brokerVersion.empty && debugLogging) {
-			addLogEntry("Detected Microsoft Identity Broker version: " ~ brokerVersion, ["debug"]);
+			addLogEntry("Detected identity broker version: " ~ brokerVersion, ["debug"]);
 		}
 
 		// First attempt to query broker-known accounts and use silent auth.
@@ -533,18 +533,18 @@ AuthResult acquire_token_interactive(string clientId, string redirectURI = DEFAU
 
 			if (silentResult.brokerTokenResponse.type != JSONType.null_) {
 				if (broker_token_response_has_error(silentResult.brokerTokenResponse)) {
-					addLogEntry("Silent Intune authentication failed; broker returned an error payload. Falling back to interactive Intune authentication");
+					addLogEntry("Silent SSO authentication failed; broker returned an error payload. Falling back to interactive SSO authentication");
 				} else if (broker_token_response_has_required_auth_elements(silentResult.brokerTokenResponse)) {
 					if (debugLogging) {
-						addLogEntry("Silent Intune authentication succeeded with a usable broker token response", ["debug"]);
+						addLogEntry("Silent SSO authentication succeeded with a usable broker token response", ["debug"]);
 					}
 					return silentResult;
 				} else {
-					addLogEntry("Silent Intune authentication returned an incomplete broker token response. Falling back to interactive authentication");
+					addLogEntry("Silent SSO authentication returned an incomplete broker token response. Falling back to interactive authentication");
 				}
 			} else {
 				if (debugLogging) {
-					addLogEntry("Silent Intune authentication returned no broker token response. Falling back to interactive authentication", ["debug"]);
+					addLogEntry("Silent SSO authentication returned no broker token response. Falling back to interactive authentication", ["debug"]);
 				}
 			}
 		} else {
@@ -565,12 +565,12 @@ AuthResult acquire_token_interactive(string clientId, string redirectURI = DEFAU
 		}
 
 		if (!brokerResult.responseIsJson) {
-			addLogEntry("Failed to parse interactive Intune JSON response");
+			addLogEntry("Failed to parse interactive broker JSON response");
 			return result;
 		}
 
 		if (brokerResult.parsedJson.type != JSONType.object) {
-			addLogEntry("Interactive Intune response was not a JSON object");
+			addLogEntry("Interactive broker response was not a JSON object");
 			return result;
 		}
 
