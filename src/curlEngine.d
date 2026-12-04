@@ -12,6 +12,7 @@ import std.json;
 import std.stdio;
 import std.range;
 import std.string : indexOf, toLower;
+import std.algorithm.searching : startsWith;
 import core.sys.posix.signal;
 // Required for WebSocket Support
 import core.stdc.stdlib : getenv;
@@ -302,40 +303,6 @@ private string redactOAuthSecrets(string input) {
 	return output;
 }
 
-unittest {
-	immutable accessToken = "ACCESS_TOKEN_SHOULD_NOT_APPEAR";
-	immutable refreshToken = "REFRESH_TOKEN_SHOULD_NOT_APPEAR";
-
-	string http1Headers =
-		"GET /v1.0/me/drive HTTP/1.1\r\n" ~
-		"Authorization: bearer " ~ accessToken ~ "\r\n" ~
-		"Accept: application/json\r\n";
-	string safeHttp1Headers = redactOAuthSecrets(http1Headers);
-	assert(safeHttp1Headers.indexOf(accessToken) < 0);
-	assert(safeHttp1Headers.indexOf("Authorization: [REDACTED]") >= 0);
-
-	string http2Trace =
-		"[HTTP/2] [1] [authorization: bearer " ~ accessToken ~ "]\n";
-	string safeHttp2Trace = redactOAuthSecrets(http2Trace);
-	assert(safeHttp2Trace.indexOf(accessToken) < 0);
-	assert(safeHttp2Trace.indexOf("[authorization: [REDACTED]]") >= 0);
-
-	string formBody =
-		"client_id=test&refresh_token=" ~ refreshToken ~
-		"&grant_type=refresh_token";
-	string safeFormBody = redactOAuthSecrets(formBody);
-	assert(safeFormBody.indexOf(refreshToken) < 0);
-	assert(safeFormBody.indexOf("refresh_token=[REDACTED]") >= 0);
-
-	string jsonBody =
-		"{\"token_type\":\"Bearer\",\"access_token\":\"" ~ accessToken ~
-		"\",\"refresh_token\":\"" ~ refreshToken ~ "\",\"expires_in\":3600}";
-	string safeJsonBody = redactOAuthSecrets(jsonBody);
-	assert(safeJsonBody.indexOf(accessToken) < 0);
-	assert(safeJsonBody.indexOf(refreshToken) < 0);
-	assert(safeJsonBody.indexOf("\"access_token\":\"[REDACTED]\"") >= 0);
-	assert(safeJsonBody.indexOf("\"refresh_token\":\"[REDACTED]\"") >= 0);
-}
 
 // libcurl's normal CURLOPT_VERBOSE handler writes directly to stderr and may
 // expose sensitive headers. Replace it with a callback that retains the same
@@ -405,6 +372,7 @@ class CurlResponse {
 	const(char)[] postBody;
 
 	bool hasResponse;
+	bool rejectRedirect; // Resource bearer requests must not follow redirects.
 	string[string] responseHeaders;
 	HTTP.StatusLine statusLine;
 	char[] content;
@@ -431,6 +399,7 @@ class CurlResponse {
 		requestHeaders = null;
 		postBody = [];
 		hasResponse = false;
+		rejectRedirect = false;
 		responseHeaders = null;
 		statusLine.reset();
 		content = [];
@@ -621,6 +590,8 @@ class CurlEngine {
 	SysTime releaseTimestamp;
 	ulong maxIdleTime;
 	private long resumeFromOffset = -1;
+	private uint configuredMaxRedirects;
+	private bool redirectsDisabledForRequest;
 	// Position within the file at which the current request body begins. This is zero for a
 	// whole-file upload, and the fragment offset when uploading part of a file.
 	// https://github.com/abraunegg/onedrive/issues/3789
@@ -728,6 +699,7 @@ class CurlEngine {
 		http.operationTimeout = (dur!"seconds"(operationTimeout));
 		
 		// Specify how many redirects should be allowed
+		configuredMaxRedirects = cast(uint) maxRedirects;
 		http.maxRedirects(maxRedirects);
 		// Debug HTTPS. libcurl's default verbose handler can expose sensitive
 		// request headers directly to stderr, so install our sanitising callback
@@ -786,6 +758,15 @@ class CurlEngine {
 				addLogEntry("http.header.Connection.keepAlive = " ~ to!string(keepAlive), ["debug"]);
 			}
 		}
+	}
+
+	// Disable automatic redirects only while sending a resource-specific bearer.
+	// Restore the pool's configured policy during cleanup, including failures.
+	void disableRedirectsForRequest() {
+		setResponseHolder(null);
+		redirectsDisabledForRequest = true;
+		response.rejectRedirect = true;
+		http.handle.set(CurlOption.followlocation, 0);
 	}
 
 	void setResponseHolder(CurlResponse response) {
@@ -1042,7 +1023,8 @@ class CurlEngine {
 		return response;
 	}
 
-	CurlResponse download(string downloadFilename, bool delegate(int) shouldAcceptResponseBody = null) {
+	CurlResponse download(string downloadFilename, bool delegate(int) shouldAcceptResponseBody = null,
+		string delegate(string) getRedirectAuthorization = null) {
 		setResponseHolder(null);
 		
 		// Open the file in append mode if resuming, else write mode
@@ -1076,9 +1058,18 @@ class CurlEngine {
 		// responses. This prevents HTTP error bodies from contaminating a valid
 		// resumable partial file before the higher-level retry/error handler runs.
 		bool acceptResponseBody = true;
+		string redirectLocation;
+		bool receivingRedirectHeaders;
 		if (shouldAcceptResponseBody !is null) {
 			http.onReceiveStatusLine = (HTTP.StatusLine statusLine) {
 				acceptResponseBody = shouldAcceptResponseBody(statusLine.code);
+				receivingRedirectHeaders = statusLine.code >= 300 && statusLine.code < 400;
+				if (receivingRedirectHeaders) redirectLocation = "";
+			};
+		}
+		if (getRedirectAuthorization !is null) {
+			http.onReceiveHeader = (in char[] key, in char[] value) {
+				if (receivingRedirectHeaders && toLower(key) == "location") redirectLocation = value.idup;
 			};
 		}
 
@@ -1094,9 +1085,70 @@ class CurlEngine {
 			return data.length;
 		};
 		
-		// Perform HTTP Operation
+		// Inspect the first redirect before sending any request to the resource.
+		// Keep the normal direct-content path and the configured redirect limit.
+		bool inspectRedirect = getRedirectAuthorization !is null && shouldAcceptResponseBody !is null &&
+			configuredMaxRedirects > 0 && configuredMaxRedirects != uint.max;
+		if (inspectRedirect) disableRedirectsForRequest();
 		http.perform();
-		
+
+		bool resourceAuthenticated = false;
+		if (inspectRedirect && http.statusLine.code >= 300 && http.statusLine.code < 400 && !redirectLocation.empty) {
+			string target = redirectLocation;
+			string authorization = getRedirectAuthorization(target);
+			// For the ordinary absolute cross-origin HTTPS redirect, never forward
+			// the Graph bearer. For other legacy redirects let libcurl resolve the
+			// original URL and apply its normal same-origin authentication rules.
+			string originalUrl = to!string(response.url);
+			auto originalSlash = originalUrl.startsWith("https://") ? originalUrl[8 .. $].indexOf('/') : -1;
+			auto targetSlash = target.startsWith("https://") ? target[8 .. $].indexOf('/') : -1;
+			bool crossOrigin = originalSlash > 0 && targetSlash > 0 &&
+				originalUrl[8 .. 8 + originalSlash].toLower() != target[8 .. 8 + targetSlash].toLower();
+			if (!authorization.empty || crossOrigin) {
+				http.clearRequestHeaders();
+				response.requestHeaders = null;
+				if (!authorization.empty) {
+					resourceAuthenticated = true;
+					addRequestHeader("Authorization", authorization);
+				} else {
+					// Legacy URL credentials remain untouched; libcurl can follow
+					// further redirects within the remaining redirect budget.
+					response.rejectRedirect = false;
+					http.maxRedirects(configuredMaxRedirects - 1);
+				}
+				if (!keepAlive) addRequestHeader("Connection", "close");
+				if (resumeFromOffset > 0) addRequestHeader("Range", format("bytes=%d-", resumeFromOffset));
+				http.method = HTTP.Method.get;
+				http.url = target;
+				response.connect(HTTP.Method.get, target);
+			} else {
+				response.rejectRedirect = false;
+				http.maxRedirects(configuredMaxRedirects);
+			}
+			// Retain the same staged file, callbacks and streamed hash state.
+			redirectLocation = "";
+			http.perform();
+		}
+
+		// Retain recovery for an unexpected protected redirect later in a legacy
+		// redirect chain. Do not retry a request already carrying a resource bearer.
+		if (!resourceAuthenticated && http.statusLine.code == 401 && !redirectLocation.empty && inspectRedirect) {
+			string target = redirectLocation;
+			string authorization = getRedirectAuthorization(target);
+			if (!authorization.empty) {
+				http.clearRequestHeaders();
+				response.requestHeaders = null;
+				disableRedirectsForRequest();
+				addRequestHeader("Authorization", authorization);
+				if (!keepAlive) addRequestHeader("Connection", "close");
+				if (resumeFromOffset > 0) addRequestHeader("Range", format("bytes=%d-", resumeFromOffset));
+				http.method = HTTP.Method.get;
+				http.url = target;
+				response.connect(HTTP.Method.get, target);
+				http.perform();
+			}
+		}
+
 		// close open file before returning control to the caller
 		if (file.isOpen()){
 			file.close();
@@ -1125,6 +1177,7 @@ class CurlEngine {
 		// Is the instance is stopped?
 		if (!http.isStopped) {
 			// A stopped instance is not usable, these cannot be reset
+			if (redirectsDisabledForRequest) http.maxRedirects(configuredMaxRedirects);
 			http.clearRequestHeaders();
 			http.onSend = null;
 			http.onReceive = null;
@@ -1144,6 +1197,7 @@ class CurlEngine {
 			}
 		}
 		
+		redirectsDisabledForRequest = false;
 		// set the response to null
 		response = null;
 

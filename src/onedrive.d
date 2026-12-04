@@ -162,6 +162,44 @@ class OneDriveException : Exception {
 	}
 }
 
+// Authentication failures from the resource token endpoint are not upload-session
+// failures (in particular, a token endpoint 404 must not recreate an upload session).
+private class SharePointAuthenticationException : OneDriveException {
+	this(string reason) { super(401, reason); }
+}
+
+// Only HTTPS SharePoint Online transfer URLs without a legacy URL credential
+// require the additional bearer token. Do not infer the resource from a drive ID.
+private string sharePointTransferResource(string url, string suffix) {
+	if (!url.startsWith("https://")) return "";
+	auto slash = url[8 .. $].indexOf('/');
+	if (slash < 0) return "";
+	auto pathStart = cast(size_t)(slash + 8);
+	string host = url[8 .. pathStart].toLower();
+	if (suffix.empty || !host.endsWith(suffix) || host.length <= suffix.length) return "";
+	string tenant = host[0 .. $ - suffix.length];
+	foreach (char c; tenant) {
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return "";
+	}
+	if (tenant[0] == '-' || tenant[$ - 1] == '-') return "";
+	// Reject userinfo, ports, fragments and ambiguous URL representations.
+	foreach (char c; url) {
+		if (c <= 0x20 || c == 0x7f || c == '\\' || c == '#') return "";
+	}
+	auto queryStart = url.indexOf('?');
+	if (queryStart < 0 || cast(size_t) queryStart < pathStart) return "";
+	string path = url[pathStart .. queryStart];
+	if (!path.endsWith("/_layouts/15/download.aspx") && !path.endsWith("/uploadSession")) return "";
+	foreach (string parameter; url[queryStart + 1 .. $].split("&")) {
+		auto equals = parameter.indexOf('=');
+		string name = equals < 0 ? parameter : parameter[0 .. equals];
+		// Preserve legacy authentication when the URL already carries a credential.
+		if (name.toLower() == "tempauth" || name.toLower() == "access_token") return "";
+	}
+	return "https://" ~ host;
+}
+
+
 // Define the 'OneDriveError' class
 class OneDriveError: Error {
 	this(string msg) {
@@ -252,8 +290,9 @@ class OneDriveApi {
 	}
 
 	// Configure the active CurlEngine using the current application settings
-	private void initialiseCurlEngine() {
-		curlEngine.initialise(appConfig.getValueLong("dns_timeout"), appConfig.getValueLong("connect_timeout"), appConfig.getValueLong("data_timeout"), appConfig.getValueLong("operation_timeout"), appConfig.defaultMaxRedirects, appConfig.getValueBool("debug_https"), appConfig.getValueString("user_agent"), appConfig.getValueBool("force_http_11"), appConfig.getValueLong("rate_limit"), appConfig.getValueLong("ip_protocol_version"), appConfig.getValueLong("max_curl_idle"), keepAlive);
+	private void initialiseCurlEngine(CurlEngine engine = null) {
+		if (engine is null) engine = curlEngine;
+		engine.initialise(appConfig.getValueLong("dns_timeout"), appConfig.getValueLong("connect_timeout"), appConfig.getValueLong("data_timeout"), appConfig.getValueLong("operation_timeout"), appConfig.defaultMaxRedirects, appConfig.getValueBool("debug_https"), appConfig.getValueString("user_agent"), appConfig.getValueBool("force_http_11"), appConfig.getValueLong("rate_limit"), appConfig.getValueLong("ip_protocol_version"), appConfig.getValueLong("max_curl_idle"), keepAlive);
 	}
 
 	// Discard the current CurlEngine and replace it with a newly constructed instance
@@ -2236,13 +2275,103 @@ class OneDriveApi {
 		(*requestHeaders)["Authorization"] = getAccessToken();
 	}
 
+	// Return an empty header for URLs that must retain the existing handling.
+	private string getSharePointTransferAuthorization(string url) {
+		string resource = sharePointTransferResource(url, appConfig.getConfiguredSharePointDomainSuffix());
+		if (resource.empty) return "";
+
+		if (appConfig.getValueBool("use_intune_sso")) {
+			throw new SharePointAuthenticationException("SharePoint resource authentication with Intune SSO requires separate validation");
+		}
+		// Use the same account's runtime cache across parallel transfer workers.
+		// Serialize token acquisition to avoid a token request per file.
+		string permission = ".default";
+		string cacheKey = tokenUrl ~ "|" ~ clientId ~ "|" ~ resource ~ "|" ~ permission;
+		synchronized (appConfig) {
+			auto cached = cacheKey in appConfig.sharePointTokens;
+			if (cached !is null && Clock.currTime() < cached.expiry) {
+				if (debugLogging) {addLogEntry("SharePoint OAuth2 Access Token Renewal Threshold (Local): " ~ to!string(cached.expiry) ~ " for " ~ resource, ["debug"]);}
+				return cached.authorization;
+			}
+			if (cached !is null && debugLogging) {addLogEntry("SharePoint OAuth2 Access Token renewal required for " ~ resource, ["debug"]);}
+
+			const(char)[] currentRefreshToken = appConfig.refreshToken.empty ? refreshToken : appConfig.refreshToken;
+			if (currentRefreshToken.empty) {
+				throw new SharePointAuthenticationException("No refresh token available for SharePoint resource authentication");
+			}
+
+			string postData = "client_id=" ~ encodeComponent(clientId) ~
+				"&grant_type=refresh_token&refresh_token=" ~ encodeComponent(to!string(currentRefreshToken)) ~
+				"&scope=" ~ encodeComponent(resource ~ "/" ~ permission) ~
+				"&redirect_uri=" ~ encodeComponent(redirectUrl);
+
+			// Use a separate transport: the active download or upload engine may already
+			// own callbacks, a file descriptor and an incremental upload hash.
+			auto tokenEngine = new CurlEngine();
+			scope(exit) object.destroy(tokenEngine);
+			initialiseCurlEngine(tokenEngine);
+			tokenEngine.connect(HTTP.Method.post, tokenUrl);
+			tokenEngine.disableRedirectsForRequest();
+			tokenEngine.setContent("application/x-www-form-urlencoded", postData);
+			if (debugLogging) {addLogEntry("Requesting SharePoint access token for " ~ resource ~ " (" ~ permission ~ ")", ["debug"]);}
+			CurlResponse tokenResponse;
+			try {
+				tokenResponse = tokenEngine.execute();
+			} catch (CurlException exception) {
+				throw new SharePointAuthenticationException("Unable to contact the SharePoint resource token endpoint");
+			}
+			auto data = tokenResponse.json();
+			if (tokenResponse.statusLine.code != 200 || data.type != JSONType.object) {
+				string reason = "SharePoint token acquisition failed (HTTP " ~ to!string(tokenResponse.statusLine.code) ~ ")";
+				// Return only numeric Entra error codes, not the raw token response.
+				if (data.type == JSONType.object && ("error_codes" in data) && data["error_codes"].type == JSONType.array) {
+					foreach (const JSONValue code; data["error_codes"].array) {
+						if (code.type == JSONType.integer) reason ~= " AADSTS" ~ to!string(code.integer);
+					}
+				}
+				throw new SharePointAuthenticationException(reason ~ "; verify SharePoint delegated permission and consent");
+			}
+			if (!("access_token" in data) || data["access_token"].type != JSONType.string ||
+				data["access_token"].str.empty || !("token_type" in data) ||
+				data["token_type"].type != JSONType.string || data["token_type"].str.toLower() != "bearer" ||
+				!("expires_in" in data) || data["expires_in"].type != JSONType.integer || data["expires_in"].integer <= 0) {
+				throw new SharePointAuthenticationException("Invalid SharePoint resource token response");
+			}
+			string authorization = "bearer " ~ strip(data["access_token"].str);
+			if (authorization == "bearer " || canFind(authorization, '\r') || canFind(authorization, '\n')) {
+				throw new SharePointAuthenticationException("Invalid SharePoint bearer credential");
+			}
+			// Renew a little before expiry, independently of the Graph token. Do not
+			// replace the existing refresh-token file during this resource-specific flow.
+			long lifetime = data["expires_in"].integer;
+			SysTime acquiredAt = Clock.currTime();
+			SysTime expiry = acquiredAt + dur!"seconds"(lifetime);
+			SysTime renewalTime = acquiredAt + dur!"seconds"(lifetime > 60 ? lifetime - 60 : lifetime);
+			appConfig.sharePointTokens[cacheKey] = ApplicationConfig.SharePointToken(authorization, renewalTime);
+			if (debugLogging) {
+				addLogEntry("SharePoint access token acquired for " ~ resource, ["debug"]);
+				addLogEntry("SharePoint OAuth2 Access Token Valid Until (Local): " ~ to!string(expiry) ~ " for " ~ resource, ["debug"]);
+				addLogEntry("SharePoint OAuth2 Access Token Renewal Threshold (Local): " ~ to!string(renewalTime) ~ " for " ~ resource, ["debug"]);
+			}
+			return authorization;
+		}
+	}
+
 	private void connect(HTTP.Method method, const(char)[] url, bool skipToken, CurlResponse response, string[string] requestHeaders=null) {
 		// If we are debug logging, output the URL being accessed and the HTTP method being used to access that URL
 		if (debugLogging) {addLogEntry("HTTP " ~ to!string(method) ~ " request to URL: " ~ to!string(url), ["debug"]);}
 
 		// Check access token first in case the request is overridden
 		if (!skipToken) addAccessTokenHeader(&requestHeaders);
+		// The only skip-token GET/PUT/DELETE transfer call sites are the existing
+		// upload-session operations. Leave pre-authenticated and Personal URLs alone.
+		string sharePointAuthorization;
+		if (skipToken && (method == HTTP.Method.get || method == HTTP.Method.put || method == HTTP.Method.del)) {
+			sharePointAuthorization = getSharePointTransferAuthorization(to!string(url));
+			if (!sharePointAuthorization.empty) requestHeaders["Authorization"] = sharePointAuthorization;
+		}
 		curlEngine.setResponseHolder(response);
+		if (!sharePointAuthorization.empty) curlEngine.disableRedirectsForRequest();
 		foreach(k, v; requestHeaders) {
 			curlEngine.addRequestHeader(k, v);
 		}
@@ -2578,7 +2707,8 @@ class OneDriveApi {
 			// contaminate a resumable partial before a transient retry.
 			auto result = curlEngine.download(
 				downloadFilename,
-				(int httpStatusCode) => isSuccessfulDownloadResponseCode(httpStatusCode)
+				(int httpStatusCode) => isSuccessfulDownloadResponseCode(httpStatusCode),
+				(string redirectUrl) => getSharePointTransferAuthorization(redirectUrl)
 			);
 			if (result !is null) {
 				if (debugLogging) {
@@ -2866,7 +2996,8 @@ class OneDriveApi {
 					}
 
 					// Check http response code, raise a OneDriveException if the operation was not successfully performed
-					if (checkHttpResponseCode(response.statusLine.code)) {
+					if (checkHttpResponseCode(response.statusLine.code) ||
+						(response.rejectRedirect && response.statusLine.code >= 300 && response.statusLine.code < 400)) {
 						// 'curl' on platforms like Ubuntu does not reliably provide the 'http.statusLine.reason' when using HTTP/2
 						// This is a curl bug, but because Ubuntu uses old packages and never updates them, we are stuck with working around this bug
 						if (response.statusLine.reason.length == 0) {
@@ -3028,6 +3159,10 @@ class OneDriveApi {
 				}
 
 			// A OneDrive API exception was thrown
+			} catch (SharePointAuthenticationException exception) {
+				// Token-endpoint errors must retain their own diagnostic, rather than
+				// being rewritten using the incomplete transfer response.
+				throw exception;
 			} catch (OneDriveException exception) {
 				// https://developer.overdrive.com/docs/reference-guide
 				// https://learn.microsoft.com/en-us/onedrive/developer/rest-api/concepts/errors?view=odsp-graph-online
