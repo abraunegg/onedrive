@@ -667,20 +667,20 @@ Client has been configured to use Microsoft Entra ID SSO via a compatible D-Bus 
 Microsoft Entra ID SSO usage criteria met - will attempt to authenticate via the D-Bus identity broker
 ...
 ```
-> [!IMPORTANT]
-> **Intune Authentication – Validated Component Versions**
-> 
-> | Component                 | Red Hat Enterprise Linux 9.9                 | Red Hat Enterprise Linux 10.3                 | Ubuntu 24.04.5                        | Ubuntu 26.04.1                           |
-> | :------------------------ | :------------------------------------------- | :-------------------------------------------- | :------------------------------------ | :--------------------------------------- |
-> | Microsoft Edge            | microsoft-edge-stable-158.0.4370.45-1.x86_64 | microsoft-edge-stable-158.0.4370.45-1.x86_64  | microsoft-edge-stable 158.0.4370.45-1 | microsoft-edge-stable 158.0.4370.45-1    |
-> | Microsoft Identity Broker | microsoft-identity-broker-3.0.2-1.el9.x86_64 | microsoft-identity-broker-3.0.2-1.el10.x86_64 | microsoft-identity-broker 3.0.2-noble | microsoft-identity-broker 3.0.2-resolute |
-> | Intune Portal             | intune-portal-1.2610.8-1.el9.x86_64          | intune-portal-1.2610.8-1.el10.x86_64          | intune-portal 1.2610.8-noble          | intune-portal 1.2610.8-resolute          |
-> | dbus                      | dbus-1.12.20-10.el9.x86_64                   | dbus-1.14.10-6.el10.x86_64                    | dbus 1.14.10-4ubuntu4.1               | dbus 1.16.2-2ubuntu4                     |
-> | dbus-broker               | dbus-broker-28-10.el9_9.x86_64               | dbus-broker-36-5.el10_3.x86_64                | Not installed                         | Not installed                            |
->
-> Microsoft Intune integration was tested and validated with `onedrive v2.5.12-35-gfbdaa75` using the above distributions and package versions on: **3 December 2026**
->
-> On all four platforms, the client detected the Microsoft Identity Broker D-Bus session, confirmed that the Intune SSO usage criteria were met, authenticated successfully, and operated correctly against Microsoft OneDrive.
+
+**Intune Authentication – Validated Component Versions**
+ 
+| Component                 | Red Hat Enterprise Linux 9.9                 | Red Hat Enterprise Linux 10.3                 | Ubuntu 24.04.5                        | Ubuntu 26.04.1                           |
+| :------------------------ | :------------------------------------------- | :-------------------------------------------- | :------------------------------------ | :--------------------------------------- |
+| Microsoft Edge            | microsoft-edge-stable-158.0.4370.45-1.x86_64 | microsoft-edge-stable-158.0.4370.45-1.x86_64  | microsoft-edge-stable 158.0.4370.45-1 | microsoft-edge-stable 158.0.4370.45-1    |
+| Microsoft Identity Broker | microsoft-identity-broker-3.0.2-1.el9.x86_64 | microsoft-identity-broker-3.0.2-1.el10.x86_64 | microsoft-identity-broker 3.0.2-noble | microsoft-identity-broker 3.0.2-resolute |
+| Intune Portal             | intune-portal-1.2610.8-1.el9.x86_64          | intune-portal-1.2610.8-1.el10.x86_64          | intune-portal 1.2610.8-noble          | intune-portal 1.2610.8-resolute          |
+| dbus                      | dbus-1.12.20-10.el9.x86_64                   | dbus-1.14.10-6.el10.x86_64                    | dbus 1.14.10-4ubuntu4.1               | dbus 1.16.2-2ubuntu4                     |
+| dbus-broker               | dbus-broker-28-10.el9_9.x86_64               | dbus-broker-36-5.el10_3.x86_64                | Not installed                         | Not installed                            |
+
+Microsoft Intune integration was tested and validated with `onedrive v2.5.12-35-gfbdaa75` using the above distributions and package versions on: **3 December 2026**
+
+On all four platforms, the client detected the Microsoft Identity Broker D-Bus session, confirmed that the Intune SSO usage criteria were met, authenticated successfully, and operated correctly against Microsoft OneDrive.
 
 > [!IMPORTANT]
 > The installation and configuration of Microsoft Intune for your platform is beyond the scope of this documentation.
@@ -697,19 +697,10 @@ Microsoft Entra ID SSO usage criteria met - will attempt to authenticate via the
 
 Himmelblau integration was tested and validated with `onedrive v2.5.12-34-g1f1c93b` using the above distribution and application version on: **4 December 2026**
 
-
-**Using Himmelblau**
-
-1. Install and configure Himmelblau and its identity broker (`himmelblau-broker`) according to the [upstream Himmelblau documentation](https://himmelblau-idm.org/docs/). The tested source-built installation included `himmelblau`, `pam-himmelblau`, `nss-himmelblau`, `himmelblau-broker`, `himmelblau-apparmor`, `himmelblau-sso` and `himmelblau-sso-policies`.
-2. Configure your Entra ID domain and permitted users in accordance with your organisation's policies, complete initial authentication and device registration, and log into the graphical desktop as the Entra ID user who will run OneDrive.
-3. From that user's graphical session, verify `aad-tool status` and the broker interface:
-   ```bash
-   busctl --user introspect com.microsoft.identity.broker1 /com/microsoft/identity/broker1
-   ```
-4. Set `use_intune_sso = "true"` in the OneDrive configuration file and run `onedrive --sync --verbose` or `onedrive --monitor --verbose` as that user.
-
-Microsoft Intune Portal and Microsoft's Identity Broker are not required for Himmelblau. The two broker implementations should not be installed together. Successful device registration and broker activation do not by themselves establish compliance with tenant Conditional Access requirements. Himmelblau installation, device enrolment and tenant policy configuration are outside the scope of OneDrive Client support; consult the upstream documentation for those tasks.
-
+> [!IMPORTANT]
+> The installation and configuration of Himmelblau, including its identity broker (`himmelblau-broker`), device enrolment and Conditional Access requirements, are beyond the scope of this documentation. Refer to the upstream Himmelblau documentation for assistance.
+>
+> Microsoft Intune Portal and Microsoft's Identity Broker are not required when using Himmelblau. The two identity broker implementations should not be installed together.
 
 #### OAuth2 Device Authorisation Flow for Microsoft Entra ID accounts
 To use this method of authentication, you must add the following configuration to your 'config' file:
