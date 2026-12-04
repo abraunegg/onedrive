@@ -1,6 +1,7 @@
 #
 # Allowed words not found in configured dictionaries
 #
+aaafd
 AADSTS
 aarch
 abraunegg
@@ -146,6 +147,7 @@ drwxrwxr
 dryrun
 DTime
 Dynu
+eab
 EContext
 edf
 eflag
@@ -199,6 +201,7 @@ gdk
 gerror
 getenforce
 getxattr
+gfbdaa
 gfortran
 GFree
 Gibi
@@ -217,6 +220,7 @@ gtk
 GVariant
 hdrs
 hideonindex
+himmelblau
 hnsecs
 holdcnt
 hostport
