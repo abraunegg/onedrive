@@ -670,15 +670,15 @@ Microsoft Entra ID SSO usage criteria met - will attempt to authenticate via the
 > [!IMPORTANT]
 > **Intune Authentication – Validated Component Versions**
 > 
-> | Component                 | Red Hat Enterprise Linux 9.8                  | Red Hat Enterprise Linux 10.2                  | Ubuntu 24.04                           | Ubuntu 26.04                              |
-> |:--------------------------|:----------------------------------------------|:-----------------------------------------------|:---------------------------------------|:------------------------------------------|
-> | Microsoft Edge            | microsoft-edge-stable-155.0.4283.45-1.x86_64 | microsoft-edge-stable-155.0.4283.45-1.x86_64  | microsoft-edge-stable 155.0.4283.45-1 | microsoft-edge-stable 155.0.4283.45-1     |
-> | Microsoft Identity Broker | microsoft-identity-broker-3.0.2-1.el9.x86_64 | microsoft-identity-broker-3.0.2-1.el10.x86_64 | microsoft-identity-broker 3.0.2-noble | microsoft-identity-broker 3.0.2-resolute  |
-> | Intune Portal             | intune-portal-1.2609.5-1.el9.x86_64          | intune-portal-1.2609.5-1.el10.x86_64          | intune-portal 1.2609.5-noble          | intune-portal 1.2609.5-resolute           |
-> | dbus                      | dbus-1.12.20-8.el9.x86_64                    | dbus-1.14.10-5.el10.x86_64                    | dbus 1.14.10-4ubuntu4.1               | dbus 1.16.2-2ubuntu4                      |
-> | dbus-broker               | dbus-broker-28-9.el9_8.x86_64                | dbus-broker-36-5.el10_2.x86_64                | not separately queried                | not separately queried                    |
+> | Component                 | Red Hat Enterprise Linux 9.9                 | Red Hat Enterprise Linux 10.3                 | Ubuntu 24.04.5                        | Ubuntu 26.04.1                           |
+> | :------------------------ | :------------------------------------------- | :-------------------------------------------- | :------------------------------------ | :--------------------------------------- |
+> | Microsoft Edge            | microsoft-edge-stable-158.0.4370.45-1.x86_64 | microsoft-edge-stable-158.0.4370.45-1.x86_64  | microsoft-edge-stable 158.0.4370.45-1 | microsoft-edge-stable 158.0.4370.45-1    |
+> | Microsoft Identity Broker | microsoft-identity-broker-3.0.2-1.el9.x86_64 | microsoft-identity-broker-3.0.2-1.el10.x86_64 | microsoft-identity-broker 3.0.2-noble | microsoft-identity-broker 3.0.2-resolute |
+> | Intune Portal             | intune-portal-1.2610.8-1.el9.x86_64          | intune-portal-1.2610.8-1.el10.x86_64          | intune-portal 1.2610.8-noble          | intune-portal 1.2610.8-resolute          |
+> | dbus                      | dbus-1.12.20-10.el9.x86_64                   | dbus-1.14.10-6.el10.x86_64                    | dbus 1.14.10-4ubuntu4.1               | dbus 1.16.2-2ubuntu4                     |
+> | dbus-broker               | dbus-broker-28-10.el9_9.x86_64               | dbus-broker-36-5.el10_3.x86_64                | Not installed                         | Not installed                            |
 >
-> Microsoft Intune integration was tested and validated with `onedrive v2.5.11-63-g47c9a3c` using the above distributions and package versions on: **13 October 2026**
+> Microsoft Intune integration was tested and validated with `onedrive v2.5.12-35-gfbdaa75` using the above distributions and package versions on: **3 December 2026**
 >
 > On all four platforms, the client detected the Microsoft Identity Broker D-Bus session, confirmed that the Intune SSO usage criteria were met, authenticated successfully, and operated correctly against Microsoft OneDrive.
 
