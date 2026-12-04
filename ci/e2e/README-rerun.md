@@ -87,6 +87,22 @@ TC0019 checks that valid `local_first + mirror_local_state` configuration is
 TC0064. This is distinct from TC0088, which validates mandatory resync
 transitions and exit status `78` rather than incompatible startup options.
 
+### Azure and National Cloud configuration resolution
+
+OC-0075–OC-0091 extend TC0019 to 91 scenarios. They exercise global defaults
+(omitted and empty options), explicit global tenant selection, USL4, USL5,
+DE and CN with a synthetic tenant ID, all four National Clouds with omitted
+or empty tenant IDs, and the existing unsupported-endpoint global fallback.
+Each scenario checks both effective Azure configuration values and exactly
+one instance of each resolved Azure authentication endpoint and SharePoint
+DNS suffix against independent expected values. Rejections must report the
+specific missing-tenant diagnostic. The existing startup-only execution and
+local-state checks apply; the new scenarios additionally verify that the
+isolated refresh token is unchanged. The result matrix records expected and
+observed values. These are configuration checks, not live sovereign-cloud
+authentication, OAuth scope issuance or transfer tests. The harness retains
+its ordinary authentication preflight requirements.
+
 ## Primary run
 
 ```bash
