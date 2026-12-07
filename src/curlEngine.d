@@ -463,20 +463,46 @@ class CurlResponse {
 
 	// Return the current value of retryAfterValue
 	int getRetryAfterValue() {
-		int delayBeforeRetry;
-		// Is 'retry-after' in the response headers
-		if ("retry-after" in responseHeaders) {
-			// Set the retry-after value
+		import std.string : strip;
+		// Retain the existing fallback for missing or invalid Retry-After headers.
+		int delayBeforeRetry = 120;
+		if (auto header = "retry-after" in responseHeaders) {
+			string retryAfter = strip(*header);
 			if (debugLogging) {
-				addLogEntry("curlEngine.http.perform() => Received a 'Retry-After' Header Response with the following value: " ~ to!string(responseHeaders["retry-after"]), ["debug"]);
-				addLogEntry("curlEngine.http.perform() => Setting retryAfterValue to: " ~ responseHeaders["retry-after"], ["debug"]);
+				addLogEntry("curlEngine.http.perform() => Received a 'Retry-After' Header Response with the following value: " ~ *header, ["debug"]);
 			}
-			delayBeforeRetry = to!int(responseHeaders["retry-after"]);
+			// Retry-After can be a non-negative delay in seconds or an HTTP date.
+			try {
+				int delay = to!int(retryAfter);
+				if (delay >= 0) {
+					delayBeforeRetry = delay;
+					if (debugLogging) {addLogEntry("curlEngine.http.perform() => Setting retryAfterValue to: " ~ to!string(delayBeforeRetry), ["debug"]);}
+					return delayBeforeRetry;
+				}
+			} catch (ConvException e) {
+				// A non-integer value may be a valid HTTP date.
+				try {
+					auto remaining = parseRFC822DateTime(retryAfter).toUTC() - Clock.currTime(UTC());
+					long delay = 0;
+					if (remaining > dur!"seconds"(0)) {
+						delay = remaining.total!"seconds";
+						// Round up so the retry does not occur before the specified date.
+						if (remaining > dur!"seconds"(delay)) {
+							delay++;
+						}
+					}
+					if (delay <= int.max) {
+						delayBeforeRetry = cast(int) delay;
+						if (debugLogging) {addLogEntry("curlEngine.http.perform() => Setting retryAfterValue to: " ~ to!string(delayBeforeRetry), ["debug"]);}
+						return delayBeforeRetry;
+					}
+				} catch (Exception e) {
+					// An invalid HTTP date must not prevent the existing retry mechanism from running.
+				}
+			}
+			if (debugLogging) {addLogEntry("HTTP Response Header retry-after value was invalid - Using a preconfigured default of: " ~ to!string(delayBeforeRetry), ["debug"]);}
 		} else {
-			// Use a 120 second delay as a default given header value was zero
 			// This value is based on log files and data when determining correct process for 429 response handling
-			delayBeforeRetry = 120;
-			// Update that we are over-riding the provided value with a default
 			if (debugLogging) {addLogEntry("HTTP Response Header retry-after value was missing - Using a preconfigured default of: " ~ to!string(delayBeforeRetry), ["debug"]);}
 		}
 		return delayBeforeRetry;
