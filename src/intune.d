@@ -229,8 +229,15 @@ string build_interactive_auth_request(string clientId, string redirectURI, strin
 }`, clientId, redirectURI, authority);
 }
 
-string build_silent_auth_request(string accountJson, string clientId, string redirectURI, string authority) {
+string build_silent_auth_request(string accountJson, string clientId, string redirectURI, string authority, string[] requestedScopes = null) {
 	string username = extract_username_from_account_json(accountJson);
+
+	// Preserve the existing Graph request unless a resource-specific scope is supplied.
+	string scopesJson = requestedScopes.length == 0 ? `[
+	  "Files.ReadWrite",
+	  "Files.ReadWrite.All",
+	  "Sites.ReadWrite.All"
+	]` : JSONValue(requestedScopes).toString();
 
 	string requestJson = format(`{
   "authParameters": {
@@ -238,17 +245,14 @@ string build_silent_auth_request(string accountJson, string clientId, string red
 	"redirectUri": "%s",
 	"authority": "%s",
 	"authorizationType": %s,
-	"requestedScopes": [
-	  "Files.ReadWrite",
-	  "Files.ReadWrite.All",
-	  "Sites.ReadWrite.All"
-	],
+	"requestedScopes": %s,
 	"additionalQueryParametersForAuthorization": {},
 	"uxContextHandle": -1`,
 		clientId,
 		redirectURI,
 		authority,
-		AUTHORIZATION_TYPE_CACHED_REFRESH_TOKEN
+		AUTHORIZATION_TYPE_CACHED_REFRESH_TOKEN,
+		scopesJson
 	);
 
 	if (!accountJson.empty) {
@@ -473,13 +477,13 @@ string get_first_broker_account_json(string clientId) {
 
 
 // Perform silent authentication via D-Bus using the Microsoft Identity Broker
-AuthResult acquire_token_silently(string accountJson, string clientId, string redirectURI = DEFAULT_REDIRECT_URI, string authority = DEFAULT_AUTHORITY) {
+AuthResult acquire_token_silently(string accountJson, string clientId, string redirectURI = DEFAULT_REDIRECT_URI, string authority = DEFAULT_AUTHORITY, string[] requestedScopes = null) {
 	AuthResult result;
 
 	version (linux) {
 		BrokerCallResult brokerResult = call_broker_method(
 			"acquireTokenSilently",
-			build_silent_auth_request(accountJson, clientId, redirectURI, authority),
+			build_silent_auth_request(accountJson, clientId, redirectURI, authority, requestedScopes),
 			10000
 		);
 

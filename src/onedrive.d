@@ -2280,9 +2280,6 @@ class OneDriveApi {
 		string resource = sharePointTransferResource(url, appConfig.getConfiguredSharePointDomainSuffix());
 		if (resource.empty) return "";
 
-		if (appConfig.getValueBool("use_intune_sso")) {
-			throw new SharePointAuthenticationException("SharePoint resource authentication with Intune SSO requires separate validation");
-		}
 		// Use the same account's runtime cache across parallel transfer workers.
 		// Serialize token acquisition to avoid a token request per file.
 		string permission = ".default";
@@ -2294,6 +2291,38 @@ class OneDriveApi {
 				return cached.authorization;
 			}
 			if (cached !is null && debugLogging) {addLogEntry("SharePoint OAuth2 Access Token renewal required for " ~ resource, ["debug"]);}
+
+			// Broker-managed accounts must acquire the SharePoint token through the broker.
+			// Do not process this response as a Graph token or modify the broker account state.
+			if (appConfig.getValueBool("use_intune_sso")) {
+				if (appConfig.intuneAccountDetails.empty) {
+					throw new SharePointAuthenticationException("No SSO account available for SharePoint resource authentication");
+				}
+				if (debugLogging) {addLogEntry("Requesting SharePoint access token via SSO for " ~ resource ~ " (" ~ permission ~ ")", ["debug"]);}
+				auto brokerResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl, [resource ~ "/" ~ permission]);
+				JSONValue brokerData = brokerResult.brokerTokenResponse;
+				if (broker_token_response_has_error(brokerData) || !hasAccessTokenData(brokerData) || !hasExpiresOn(brokerData)) {
+					throw new SharePointAuthenticationException("Silent SSO SharePoint token acquisition failed or returned an invalid response; verify broker support and SharePoint consent");
+				}
+				string brokerAuthorization = "bearer " ~ strip(brokerData["accessToken"].str);
+				if (brokerAuthorization == "bearer " || canFind(brokerAuthorization, '\r') || canFind(brokerAuthorization, '\n') || brokerAuthorization == appConfig.accessToken) {
+					throw new SharePointAuthenticationException("Invalid SharePoint SSO bearer credential");
+				}
+				// Broker expiry is an absolute Unix timestamp in milliseconds.
+				SysTime brokerExpiry = SysTime.fromUnixTime(brokerData["expiresOn"].integer / 1000);
+				SysTime brokerAcquiredAt = Clock.currTime();
+				if (brokerExpiry <= brokerAcquiredAt) {
+					throw new SharePointAuthenticationException("SharePoint SSO access token has expired");
+				}
+				SysTime brokerRenewalTime = brokerExpiry - brokerAcquiredAt > dur!"seconds"(60) ? brokerExpiry - dur!"seconds"(60) : brokerExpiry;
+				appConfig.sharePointTokens[cacheKey] = ApplicationConfig.SharePointToken(brokerAuthorization, brokerRenewalTime);
+				if (debugLogging) {
+					addLogEntry("SharePoint access token acquired via SSO for " ~ resource, ["debug"]);
+					addLogEntry("SharePoint OAuth2 Access Token Valid Until (Local): " ~ to!string(brokerExpiry) ~ " for " ~ resource, ["debug"]);
+					addLogEntry("SharePoint OAuth2 Access Token Renewal Threshold (Local): " ~ to!string(brokerRenewalTime) ~ " for " ~ resource, ["debug"]);
+				}
+				return brokerAuthorization;
+			}
 
 			const(char)[] currentRefreshToken = appConfig.refreshToken.empty ? refreshToken : appConfig.refreshToken;
 			if (currentRefreshToken.empty) {
