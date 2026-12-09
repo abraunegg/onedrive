@@ -197,6 +197,24 @@ the upload is blocked; the workflow also explicitly excludes `refresh_token`
 filenames as a separate safeguard. Do not add a test that writes authentication
 files under the published logs/state directories.
 
+## TC0086 — HTTPS transfer credential redaction
+
+TC0086 retains the authenticated text probe and adds a 21 MiB upload with
+10 MiB fragments, followed by an independent download-only sync with a fresh
+configuration and database. Both files must match their original SHA-256
+hashes. Both phases capture HTTPS diagnostics in memory and check the existing
+OAuth assertions plus URL `tempauth` and `access_token` parameters before
+publishing artifacts. If exposure is detected, the phase transcript is withheld;
+metadata and failure messages contain no credential values.
+
+The upload and download metadata each record `tempauth_observation` as PASS,
+FAIL or NOT EXERCISED, and whether an application-level redacted URL was seen.
+Absence of a legacy URL credential is not evidence of legacy redaction; review
+these observations across the legacy Business and SharePoint profiles. Entra
+profiles additionally require SharePoint resource authentication in both phases.
+The existing Authorization and HTTPS diagnostic assertions apply to both phases.
+No new testcase, account profile or credential is required.
+
 ## Issue #3970 — upload-only local filesystem immutability (Phase A)
 
 **This test uplift intentionally precedes the application fix.** The existing

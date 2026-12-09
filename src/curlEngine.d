@@ -194,7 +194,7 @@ private string redactHeaderValue(string input, string headerName) {
 // Replace OAuth token values carried in application/x-www-form-urlencoded
 // request bodies or URL query strings. OAuth token values cannot contain a raw
 // '&', so the field boundary can be identified without decoding the payload.
-private string redactFormValue(string input, string fieldName) {
+private string redactFormValue(string input, string fieldName, bool queryOnly = false) {
 	immutable string redactedValue = "[REDACTED]";
 	string marker = fieldName ~ "=";
 	size_t searchFrom = 0;
@@ -202,10 +202,11 @@ private string redactFormValue(string input, string fieldName) {
 	while (searchFrom < input.length) {
 		size_t fieldStart = findAsciiCaseInsensitive(input, marker, searchFrom);
 		if (fieldStart == size_t.max) break;
-		bool validBoundary = (fieldStart == 0) ||
-			(input[fieldStart - 1] == '&') || (input[fieldStart - 1] == '?') ||
+		bool queryBoundary = fieldStart > 0 &&
+			(input[fieldStart - 1] == '&' || input[fieldStart - 1] == '?');
+		bool validBoundary = queryBoundary || (!queryOnly && ((fieldStart == 0) ||
 			(input[fieldStart - 1] == ' ') || (input[fieldStart - 1] == '\t') ||
-			(input[fieldStart - 1] == '\r') || (input[fieldStart - 1] == '\n');
+			(input[fieldStart - 1] == '\r') || (input[fieldStart - 1] == '\n')));
 		if (!validBoundary) {
 			searchFrom = fieldStart + marker.length;
 			continue;
@@ -213,8 +214,13 @@ private string redactFormValue(string input, string fieldName) {
 
 		size_t valueStart = fieldStart + marker.length;
 		size_t valueEnd = valueStart;
+		// Preserve the closing delimiters of quoted URLs, JSON and HTTP/2 traces.
+		// A second diagnostic pass must not consume or duplicate the redaction marker.
+		if (input[valueStart .. $].startsWith(redactedValue)) valueEnd += redactedValue.length;
 		while ((valueEnd < input.length) &&
-			(input[valueEnd] != '&') &&
+			(input[valueEnd] != '&') && (input[valueEnd] != '#') &&
+			(input[valueEnd] != '"') && (input[valueEnd] != '\'') &&
+			(input[valueEnd] != ']') &&
 			(input[valueEnd] != ' ') && (input[valueEnd] != '\t') &&
 			(input[valueEnd] != '\r') && (input[valueEnd] != '\n')) {
 			valueEnd++;
@@ -224,6 +230,17 @@ private string redactFormValue(string input, string fieldName) {
 		searchFrom = valueStart + redactedValue.length;
 	}
 
+	return input;
+}
+
+// Sanitise credential-bearing transfer URL query parameters in application logs.
+// Do not apply form/header redaction to ordinary log messages or alter live URLs.
+string redactTransferUrlSecrets(string input) {
+	foreach (char c; input) {
+		if (c == '?' || c == '&') {
+			return redactFormValue(redactFormValue(input, "tempauth", true), "access_token", true);
+		}
+	}
 	return input;
 }
 
@@ -298,6 +315,7 @@ private string redactOAuthSecrets(string input) {
 	output = redactHeaderValue(output, "Proxy-Authorization");
 	output = redactFormValue(output, "access_token");
 	output = redactFormValue(output, "refresh_token");
+	output = redactFormValue(output, "tempauth", true);
 	output = redactJsonStringValue(output, "access_token");
 	output = redactJsonStringValue(output, "refresh_token");
 	return output;
