@@ -35,7 +35,7 @@ Several configuration options change how the HTTP transport behaves:
 
 The normal OAuth flow uses an authorisation-code exchange. Where a graphical browser environment is available, the client can start a temporary loopback listener, open the Microsoft authorisation URL in the browser and receive the returned authorisation code on the local callback. The authorisation request carries a randomly generated OAuth `state` value, and a callback that does not return the same value is rejected. If that workflow cannot be used, the existing manual redirect-URI workflow remains available.
 
-The client also supports the OAuth device-authorisation flow when configured, and Microsoft Intune broker authentication where applicable.
+The client also supports the OAuth device-authorisation flow when configured, and Microsoft Entra ID SSO through a compatible D-Bus identity broker (Microsoft Intune or Himmelblau) where applicable.
 
 MFA and Conditional Access are handled by the Microsoft identity flow. They are not implemented as a separate authentication protocol inside this client.
 
@@ -578,7 +578,7 @@ The broad ownership boundaries are:
 * `clientSideFiltering.d` - reusable skip/sync-list matching logic;
 * `localAuth.d` - loopback OAuth callback handling;
 * `time.d` - Microsoft service time validation and safety gating;
-* `intune.d` - Intune/broker integration;
+* `intune.d` - Microsoft Identity Broker-compatible D-Bus integration;
 * `xattr.d` - optional local extended-attribute metadata; and
 * `util.d`, `qxor.d`, `log.d` and `config.d` - shared support services.
 

@@ -27,6 +27,7 @@ class OptionConflictScenario:
     # Config-parser errors can terminate before runtime config display and
     # checkForBasicOptionConflicts(). Keep this separate from validator cases.
     expected_stage: str = "validator"
+    resolved: tuple[tuple[str, str], ...] = ()
 
 
 class TestCase0019LoggingAndRunningConfig(E2ETestCase):
@@ -35,12 +36,12 @@ class TestCase0019LoggingAndRunningConfig(E2ETestCase):
     description = (
         "Validate custom log_dir and effective runtime configuration, then "
         "stress-test checkForBasicOptionConflicts with isolated negative and "
-        "positive controls, including mirror_local_state compatibility"
+        "positive controls, including mirror_local_state compatibility and Azure cloud resolution"
     )
 
     LOGGING_SCENARIO = "OC-0001"
     CONFIG_OPTION_PATTERN = re.compile(
-        r"^Config option '(?P<name>[^']+)'\s*=\s*(?P<value>.*?)\s*$",
+        r"^Config option '(?P<name>[^']+)'[ \t]*=[ \t]*(?P<value>[^\r\n]*)\r?$",
         re.MULTILINE,
     )
     # Only these startup markers are checked. Merely mentioning OneDrive in a
@@ -61,11 +62,12 @@ class TestCase0019LoggingAndRunningConfig(E2ETestCase):
                 cli: tuple[str, ...] = (), errors: tuple[str, ...] = (),
                 effective: tuple[tuple[str, str], ...] = (),
                 accepted: bool = False,
-                stage: str = "validator") -> None:
+                stage: str = "validator",
+                resolved: tuple[tuple[str, str], ...] = ()) -> None:
             cases.append(OptionConflictScenario(
                 scenario_id=f"OC-{len(cases) + 2:04d}", label=label,
                 config=config, cli=cli, errors=errors, effective=effective,
-                expected_exit=0 if accepted else 1, expected_stage=stage,
+                expected_exit=0 if accepted else 1, expected_stage=stage, resolved=resolved,
             ))
 
         # Permission validation and mutually exclusive operational modes.
@@ -257,6 +259,48 @@ class TestCase0019LoggingAndRunningConfig(E2ETestCase):
         add("force-sync accepted with sync and single-directory", accepted=True,
             cli=("--sync", "--single-directory", "testscope", "--force-sync"))
 
+        # OC-0075 onward: configuration-only National Cloud resolution. The
+        # expected endpoint/suffix pairs are independent of the D implementation.
+        tenant = "11111111-2222-3333-4444-555555555555"
+        clouds = (
+            ("USL4", "https://login.microsoftonline.us", ".sharepoint.us"),
+            ("USL5", "https://login.microsoftonline.us", ".sharepoint-mil.us"),
+            ("DE", "https://login.microsoftonline.de", ".sharepoint.de"),
+            ("CN", "https://login.chinacloudapi.cn", ".sharepoint.cn"),
+        )
+        global_auth = "https://login.microsoftonline.com"
+        global_suffix = ".sharepoint.com"
+
+        def cloud_case(label: str, endpoint: str | None, tenant_id: str | None,
+                       auth: str, suffix: str, *, accepted: bool = True,
+                       diagnostics: tuple[str, ...] = ()) -> None:
+            config = tuple(f'{key} = "{value}"' for key, value in (
+                ("azure_ad_endpoint", endpoint), ("azure_tenant_id", tenant_id),
+            ) if value is not None)
+            add(label, config=config, accepted=accepted, errors=diagnostics,
+                effective=(("azure_ad_endpoint", endpoint or ""),
+                           ("azure_tenant_id", tenant_id or "")),
+                resolved=(("Configured Azure Authentication Endpoint", auth),
+                          ("Configured SharePoint DNS Suffix", suffix)))
+
+        cloud_case("global cloud; both options omitted", None, None, global_auth, global_suffix)
+        cloud_case("global cloud; both options empty", "", "", global_auth, global_suffix)
+        cloud_case("global cloud; endpoint omitted, tenant configured", None, tenant, global_auth, global_suffix)
+        cloud_case("global cloud; endpoint empty, tenant configured", "", tenant, global_auth, global_suffix)
+        for endpoint, auth, suffix in clouds:
+            cloud_case(f"{endpoint} with tenant configured", endpoint, tenant, auth, suffix)
+        for tenant_id, label in ((None, "omitted"), ("", "empty")):
+            for endpoint, auth, suffix in clouds:
+                cloud_case(f"{endpoint} with tenant {label}", endpoint, tenant_id, auth, suffix,
+                           accepted=False, diagnostics=(
+                               "ERROR: config option 'azure_tenant_id' cannot be empty when 'azure_ad_endpoint' is configured",
+                           ))
+        # Preserve the existing unsupported-endpoint fallback, not a new policy.
+        cloud_case("unsupported endpoint falls back to global", "UNSUPPORTED", tenant,
+                   global_auth, global_suffix, diagnostics=(
+                       "Unknown Azure AD Endpoint - using Global Azure AD Endpoints",
+                   ))
+
         return cases
 
     @staticmethod
@@ -395,6 +439,15 @@ class TestCase0019LoggingAndRunningConfig(E2ETestCase):
             for key, expected in scenario.effective:
                 if visible.get(key) != expected:
                     errors.append(f'effective {key} expected {expected}, got {visible.get(key)!r}')
+            resolved_values: dict[str, list[str]] = {}
+            for key, expected in scenario.resolved:
+                # Require exactly one complete output line, not a substring or
+                # an accidental match against an unrelated diagnostic.
+                values = re.findall(r"^" + re.escape(key) + r"[ \t]*=[ \t]*([^\r\n]*)\r?$",
+                                    combined, re.MULTILINE)
+                resolved_values[key] = [value.strip() for value in values]
+                if resolved_values[key] != [expected]:
+                    errors.append(f'resolved {key} expected exactly [{expected!r}], got {resolved_values[key]!r}')
             if scenario.expected_stage == "validator":
                 if not visible:
                     errors.append('missing --display-running-config effective options')
@@ -416,6 +469,8 @@ class TestCase0019LoggingAndRunningConfig(E2ETestCase):
                 errors.append('rejected configuration modified runtime config/auth/database state')
             if scenario.expected_exit == 1 and {p.name for p in conf.iterdir()} != original_conf_names:
                 errors.append('rejected configuration created or removed runtime config files')
+            if scenario.resolved and self._snapshot([conf / 'refresh_token'])['refresh_token'] != original_config['refresh_token']:
+                errors.append('cloud configuration check modified authentication state')
             if (conf / 'items.sqlite3').exists():
                 errors.append('items.sqlite3 unexpectedly created')
 
@@ -433,6 +488,11 @@ class TestCase0019LoggingAndRunningConfig(E2ETestCase):
                 'stdout': str(stdout),
                 'stderr': str(stderr),
             }
+            if scenario.resolved:
+                record['expected_effective'] = dict(scenario.effective)
+                record['observed_effective'] = {key: visible.get(key) for key, _ in scenario.effective}
+                record['expected_resolved'] = dict(scenario.resolved)
+                record['observed_resolved'] = resolved_values
             records.append(record)
             if errors:
                 failures.append(f'{scenario.scenario_id} ({scenario.label}): ' + '; '.join(errors))

@@ -1,6 +1,7 @@
 #
 # Allowed words not found in configured dictionaries
 #
+aaafd
 AADSTS
 aarch
 abraunegg
@@ -146,6 +147,7 @@ drwxrwxr
 dryrun
 DTime
 Dynu
+eab
 EContext
 edf
 eflag
@@ -154,6 +156,7 @@ eis
 ele
 endinaness
 enduml
+entra
 Entra
 envp
 eopkg
@@ -187,6 +190,7 @@ FFFD
 fhandler
 flto
 fno
+followlocation
 forw
 fpstate
 fracsec
@@ -199,6 +203,7 @@ gdk
 gerror
 getenforce
 getxattr
+gfbdaa
 gfortran
 GFree
 Gibi
@@ -218,6 +223,7 @@ GVariant
 hdrs
 healthcheck
 hideonindex
+himmelblau
 hnsecs
 holdcnt
 hostport

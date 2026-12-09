@@ -162,6 +162,44 @@ class OneDriveException : Exception {
 	}
 }
 
+// Authentication failures from the resource token endpoint are not upload-session
+// failures (in particular, a token endpoint 404 must not recreate an upload session).
+private class SharePointAuthenticationException : OneDriveException {
+	this(string reason) { super(401, reason); }
+}
+
+// Only HTTPS SharePoint Online transfer URLs without a legacy URL credential
+// require the additional bearer token. Do not infer the resource from a drive ID.
+private string sharePointTransferResource(string url, string suffix) {
+	if (!url.startsWith("https://")) return "";
+	auto slash = url[8 .. $].indexOf('/');
+	if (slash < 0) return "";
+	auto pathStart = cast(size_t)(slash + 8);
+	string host = url[8 .. pathStart].toLower();
+	if (suffix.empty || !host.endsWith(suffix) || host.length <= suffix.length) return "";
+	string tenant = host[0 .. $ - suffix.length];
+	foreach (char c; tenant) {
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return "";
+	}
+	if (tenant[0] == '-' || tenant[$ - 1] == '-') return "";
+	// Reject userinfo, ports, fragments and ambiguous URL representations.
+	foreach (char c; url) {
+		if (c <= 0x20 || c == 0x7f || c == '\\' || c == '#') return "";
+	}
+	auto queryStart = url.indexOf('?');
+	if (queryStart < 0 || cast(size_t) queryStart < pathStart) return "";
+	string path = url[pathStart .. queryStart];
+	if (!path.endsWith("/_layouts/15/download.aspx") && !path.endsWith("/uploadSession")) return "";
+	foreach (string parameter; url[queryStart + 1 .. $].split("&")) {
+		auto equals = parameter.indexOf('=');
+		string name = equals < 0 ? parameter : parameter[0 .. equals];
+		// Preserve legacy authentication when the URL already carries a credential.
+		if (name.toLower() == "tempauth" || name.toLower() == "access_token") return "";
+	}
+	return "https://" ~ host;
+}
+
+
 // Define the 'OneDriveError' class
 class OneDriveError: Error {
 	this(string msg) {
@@ -252,8 +290,9 @@ class OneDriveApi {
 	}
 
 	// Configure the active CurlEngine using the current application settings
-	private void initialiseCurlEngine() {
-		curlEngine.initialise(appConfig.getValueLong("dns_timeout"), appConfig.getValueLong("connect_timeout"), appConfig.getValueLong("data_timeout"), appConfig.getValueLong("operation_timeout"), appConfig.defaultMaxRedirects, appConfig.getValueBool("debug_https"), appConfig.getValueString("user_agent"), appConfig.getValueBool("force_http_11"), appConfig.getValueLong("rate_limit"), appConfig.getValueLong("ip_protocol_version"), appConfig.getValueLong("max_curl_idle"), keepAlive);
+	private void initialiseCurlEngine(CurlEngine engine = null) {
+		if (engine is null) engine = curlEngine;
+		engine.initialise(appConfig.getValueLong("dns_timeout"), appConfig.getValueLong("connect_timeout"), appConfig.getValueLong("data_timeout"), appConfig.getValueLong("operation_timeout"), appConfig.defaultMaxRedirects, appConfig.getValueBool("debug_https"), appConfig.getValueString("user_agent"), appConfig.getValueBool("force_http_11"), appConfig.getValueLong("rate_limit"), appConfig.getValueLong("ip_protocol_version"), appConfig.getValueLong("max_curl_idle"), keepAlive);
 	}
 
 	// Discard the current CurlEngine and replace it with a newly constructed instance
@@ -609,6 +648,17 @@ class OneDriveApi {
 		response = null;
 	}
 
+	// Explicit read-only Graph scopes for both silent and interactive broker requests.
+	// A null list retains the broker's existing read-write request.
+	private string[] graphBrokerScopes() {
+		if (appConfig.getValueBool("read_only_auth_scope")) {
+			if (debugLogging) {addLogEntry("SSO Graph requested scopes: Files.Read Files.Read.All Sites.Read.All", ["debug"]);}
+			return ["Files.Read", "Files.Read.All", "Sites.Read.All"];
+		}
+		if (debugLogging) {addLogEntry("SSO Graph requested scopes: Files.ReadWrite Files.ReadWrite.All Sites.ReadWrite.All", ["debug"]);}
+		return null;
+	}
+
 	// Authenticate this client against Microsoft OneDrive API using one of the 3 authentication methods this client supports
 	bool authorise() {
 		// Set this function name
@@ -632,7 +682,7 @@ class OneDriveApi {
 			// Do we have a saved account file?
 			if (!exists(appConfig.intuneAccountDetailsFilePath)) {
 				// No file exists locally
-				auto intuneAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
+				auto intuneAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl, graphBrokerScopes());
 				JSONValue intuneBrokerJSONData = intuneAuthResult.brokerTokenResponse;
 
 				// Is the response JSON data valid?
@@ -648,12 +698,12 @@ class OneDriveApi {
 						return true;
 					} else {
 						// no ... expected values not available
-						addLogEntry("Required JSON elements are not present in the Intune JSON response");
+						addLogEntry("Required JSON elements are not present in the broker JSON response");
 						return false;
 					}
 				} else {
 					// Not a valid JSON response
-					addLogEntry("Invalid JSON Intune JSON response when attempting access authentication");
+					addLogEntry("Invalid broker JSON response when attempting access authentication");
 					return false;
 				}
 			} else {
@@ -674,7 +724,7 @@ class OneDriveApi {
 						return authorise();
 					} else {
 						// We have loaded some Intune Account details, try and use them
-						auto intuneAuthResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl);
+						auto intuneAuthResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl, graphBrokerScopes());
 						JSONValue intuneBrokerJSONData = intuneAuthResult.brokerTokenResponse;
 						// Is the JSON data valid?
 						if ((intuneBrokerJSONData.type() == JSONType.object)) {
@@ -690,19 +740,19 @@ class OneDriveApi {
 							} else {
 								// Broker 3.x can return an error payload for silent auth even when account details are valid.
 								// Fall back to the interactive broker flow rather than hard failing.
-								if (debugLogging) {addLogEntry("Cached Intune silent authentication failed or returned an incomplete broker token response - falling back to interactive Intune authentication", ["debug"]);}
-								auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
+								if (debugLogging) {addLogEntry("Cached SSO silent authentication failed or returned an incomplete broker token response - falling back to interactive SSO authentication", ["debug"]);}
+								auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl, graphBrokerScopes());
 								JSONValue interactiveBrokerJSONData = interactiveAuthResult.brokerTokenResponse;
 								if ((interactiveBrokerJSONData.type() == JSONType.object)) {
 									if ((hasAccessTokenData(interactiveBrokerJSONData)) && (hasUsableIntuneAccountData(interactiveBrokerJSONData)) && (hasExpiresOn(interactiveBrokerJSONData))) {
 										processIntuneResponse(interactiveBrokerJSONData);
 										return true;
 									} else {
-										addLogEntry("Required JSON elements are not present in the Intune JSON response");
+										addLogEntry("Required JSON elements are not present in the broker JSON response");
 										return false;
 									}
 								} else {
-									addLogEntry("Invalid JSON Intune JSON response when attempting fallback interactive authentication");
+									addLogEntry("Invalid broker JSON response when attempting fallback interactive authentication");
 									return false;
 								}
 							}
@@ -1089,9 +1139,9 @@ class OneDriveApi {
 		if (!recoveredAccountJson.empty) {
 			if (debugLogging) {
 				if (forceBrokerRefresh) {
-					addLogEntry("Refreshed Intune account details from Microsoft Identity Broker", ["debug"]);
+					addLogEntry("Refreshed broker account details from identity broker", ["debug"]);
 				} else {
-					addLogEntry("Recovered Intune account details from Microsoft Identity Broker", ["debug"]);
+					addLogEntry("Recovered broker account details from identity broker", ["debug"]);
 				}
 			}
 			appConfig.intuneAccountDetails = recoveredAccountJson;
@@ -1101,8 +1151,85 @@ class OneDriveApi {
 		return "";
 	}
 
+	// Inspect scope metadata only; never decode or log a bearer token or broker response.
+	// Brokers may return the scope list as a string or an array. Missing or malformed
+	// metadata is not evidence that a token has read-only permissions.
+	private string[] observeTokenScopes(const ref JSONValue data, string resource, bool broker) {
+		string[] observed;
+		bool malformed = false;
+		if (data.type == JSONType.object) {
+			string[] fields = broker ? ["grantedScopes", "scope", "scopes"] : ["scope"];
+			foreach (field; fields) {
+				if (!(field in data)) continue;
+				auto value = data[field];
+				if (value.type == JSONType.string) {
+					observed ~= value.str.split();
+				} else if (value.type == JSONType.array) {
+					foreach (const JSONValue entry; value.array) {
+						if (entry.type != JSONType.string) { malformed = true; break; }
+						observed ~= entry.str.split();
+					}
+				} else {
+					malformed = true;
+				}
+			}
+		}
+		// Restrict diagnostic output to short, scope-shaped identifiers, not arbitrary JSON.
+		foreach (name; observed) {
+			if (name.empty || name.length > 160) { malformed = true; break; }
+			foreach (char c; name) {
+				if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+					(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ':' || c == '/')) {
+					malformed = true;
+					break;
+				}
+			}
+		}
+		if (malformed || observed.empty) {
+			if (debugLogging) {addLogEntry(resource ~ " returned scope metadata: unavailable or invalid", ["debug"]);}
+			return null;
+		}
+		if (debugLogging) {addLogEntry(resource ~ " returned scope metadata: " ~ observed.join(" "), ["debug"]);}
+		return observed;
+	}
+
+	// Apply read-only Graph enforcement before installing a broker access token.
+	// Do not accept unknown or broader permissions as proof of read-only access.
+	private void validateGraphBrokerScopes(const ref JSONValue data) {
+		auto observed = observeTokenScopes(data, "SSO Graph", true);
+		if (!appConfig.getValueBool("read_only_auth_scope")) return;
+		bool hasReadScope = false;
+		bool permitted = !observed.empty;
+		foreach (name; observed) {
+			string permission = name.toLower();
+			foreach (endpoint; [appConfig.globalGraphEndpoint, appConfig.usl4GraphEndpoint,
+				appConfig.usl5GraphEndpoint, appConfig.deGraphEndpoint, appConfig.cnGraphEndpoint]) {
+				if (permission.startsWith(endpoint ~ "/")) {
+					permission = permission[endpoint.length + 1 .. $];
+					break;
+				}
+			}
+			switch (permission) {
+				case "files.read", "files.read.all", "sites.read.all":
+					hasReadScope = true;
+					break;
+				case "openid", "profile", "email", "offline_access", "user.read":
+					break;
+				default:
+					permitted = false;
+					break;
+			}
+		}
+		if (!permitted || !hasReadScope) {
+			addLogEntry("ERROR: Unable to verify read-only SSO Graph authentication scopes; existing consent or missing scope metadata may require investigation");
+			releaseCurlEngine();
+			forceExit();
+		}
+	}
+
 	// Process Intune JSON response data
 	void processIntuneResponse(JSONValue intuneBrokerJSONData) {
+		validateGraphBrokerScopes(intuneBrokerJSONData);
 		// Set this function name
 		string thisFunctionName = format("%s.%s", strip(__MODULE__) , strip(getFunctionName!({})));
 
@@ -1113,7 +1240,7 @@ class OneDriveApi {
 
 		// Store in appConfig (to match standard flow)
 		appConfig.accessTokenExpiration = expiryTime;
-		addLogEntry("Intune access token expires at: " ~ to!string(appConfig.accessTokenExpiration));
+		addLogEntry("SSO access token expires at: " ~ to!string(appConfig.accessTokenExpiration));
 
 		// Configure the 'accessToken' based on Intune response
 		appConfig.accessToken = "bearer " ~ strip(intuneBrokerJSONData["accessToken"].str);
@@ -1126,18 +1253,18 @@ class OneDriveApi {
 		if (("account" in intuneBrokerJSONData.object) !is null && intuneBrokerJSONData["account"].type == JSONType.object) {
 			appConfig.intuneAccountDetails = to!string(intuneBrokerJSONData["account"]);
 			if (debugLogging) {
-				addLogEntry("Using embedded Intune account details from brokerTokenResponse", ["debug"]);
+				addLogEntry("Using embedded broker account details from brokerTokenResponse", ["debug"]);
 			}
 		} else {
 			if (debugLogging) {
-				addLogEntry("No embedded Intune account details present in brokerTokenResponse - recovering from Microsoft Identity Broker", ["debug"]);
+				addLogEntry("No embedded broker account details present in brokerTokenResponse - recovering from identity broker", ["debug"]);
 			}
 			appConfig.intuneAccountDetails = recoverIntuneAccountDataFromBroker(true);
 		}
 
 		// If we still do not have account details, do not write an empty file
 		if (appConfig.intuneAccountDetails.empty) {
-			addLogEntry("Unable to recover Intune account details required for future silent authentication");
+			addLogEntry("Unable to recover broker account details required for future silent authentication");
 			return;
 		}
 
@@ -2176,7 +2303,7 @@ class OneDriveApi {
 		// Has the client been configured to use Intune SSO via Microsoft Identity Broker (microsoft-identity-broker) dbus session
 		if (appConfig.getValueBool("use_intune_sso")) {
 			// The client is configured to use Intune SSO via Microsoft Identity Broker dbus session
-			auto intuneAuthResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl);
+			auto intuneAuthResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl, graphBrokerScopes());
 			JSONValue intuneBrokerJSONData = intuneAuthResult.brokerTokenResponse;
 			// Is the JSON data valid?
 			if ((intuneBrokerJSONData.type() == JSONType.object)) {
@@ -2189,22 +2316,22 @@ class OneDriveApi {
 					processIntuneResponse(intuneBrokerJSONData);
 				} else {
 					// Broker 3.x can return an error payload for silent renewal; fall back to interactive broker auth.
-					if (debugLogging) {addLogEntry("Silent Intune access token renewal failed or returned an incomplete broker token response - falling back to interactive Intune authentication", ["debug"]);}
-					auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
+					if (debugLogging) {addLogEntry("Silent SSO access token renewal failed or returned an incomplete broker token response - falling back to interactive SSO authentication", ["debug"]);}
+					auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl, graphBrokerScopes());
 					JSONValue interactiveBrokerJSONData = interactiveAuthResult.brokerTokenResponse;
 					if ((interactiveBrokerJSONData.type() == JSONType.object)) {
 						if ((hasAccessTokenData(interactiveBrokerJSONData)) && (hasUsableIntuneAccountData(interactiveBrokerJSONData)) && (hasExpiresOn(interactiveBrokerJSONData))) {
 							processIntuneResponse(interactiveBrokerJSONData);
 						} else {
-							addLogEntry("Required Intune JSON elements are not present in the Intune JSON response");
+							addLogEntry("Required JSON elements are not present in the broker JSON response");
 						}
 					} else {
-						addLogEntry("Invalid Intune JSON response when attempting fallback interactive access token renewal");
+						addLogEntry("Invalid broker JSON response when attempting fallback interactive access token renewal");
 					}
 				}
 			} else {
 				// Not a valid JSON response
-				addLogEntry("Invalid Intune JSON response when attempting access token renewal");
+				addLogEntry("Invalid broker JSON response when attempting access token renewal");
 			}
 		} else {
 			// Normal authentication method
@@ -2236,13 +2363,134 @@ class OneDriveApi {
 		(*requestHeaders)["Authorization"] = getAccessToken();
 	}
 
+	// Return an empty header for URLs that must retain the existing handling.
+	private string getSharePointTransferAuthorization(string url) {
+		string resource = sharePointTransferResource(url, appConfig.getConfiguredSharePointDomainSuffix());
+		if (resource.empty) return "";
+
+		// Use the same account's runtime cache across parallel transfer workers.
+		// Serialize token acquisition to avoid a token request per file.
+		string permission = ".default";
+		string cacheKey = tokenUrl ~ "|" ~ clientId ~ "|" ~ resource ~ "|" ~ permission;
+		synchronized (appConfig) {
+			auto cached = cacheKey in appConfig.sharePointTokens;
+			if (cached !is null && Clock.currTime() < cached.expiry) {
+				if (debugLogging) {addLogEntry("SharePoint OAuth2 Access Token Renewal Threshold (Local): " ~ to!string(cached.expiry) ~ " for " ~ resource, ["debug"]);}
+				return cached.authorization;
+			}
+			if (cached !is null && debugLogging) {addLogEntry("SharePoint OAuth2 Access Token renewal required for " ~ resource, ["debug"]);}
+
+			// Broker-managed accounts must acquire the SharePoint token through the broker.
+			// Do not process this response as a Graph token or modify the broker account state.
+			if (appConfig.getValueBool("use_intune_sso")) {
+				if (appConfig.intuneAccountDetails.empty) {
+					throw new SharePointAuthenticationException("No SSO account available for SharePoint resource authentication");
+				}
+				if (debugLogging) {addLogEntry("Requesting SharePoint access token via SSO for " ~ resource ~ " (" ~ permission ~ ")", ["debug"]);}
+				auto brokerResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl, [resource ~ "/" ~ permission]);
+				JSONValue brokerData = brokerResult.brokerTokenResponse;
+				if (broker_token_response_has_error(brokerData) || !hasAccessTokenData(brokerData) || !hasExpiresOn(brokerData)) {
+					throw new SharePointAuthenticationException("Silent SSO SharePoint token acquisition failed or returned an invalid response; verify broker support and SharePoint consent");
+				}
+				string brokerAuthorization = "bearer " ~ strip(brokerData["accessToken"].str);
+				if (brokerAuthorization == "bearer " || canFind(brokerAuthorization, '\r') || canFind(brokerAuthorization, '\n') || brokerAuthorization == appConfig.accessToken) {
+					throw new SharePointAuthenticationException("Invalid SharePoint SSO bearer credential");
+				}
+				observeTokenScopes(brokerData, "SSO SharePoint", true);
+				// Broker expiry is an absolute Unix timestamp in milliseconds.
+				SysTime brokerExpiry = SysTime.fromUnixTime(brokerData["expiresOn"].integer / 1000);
+				SysTime brokerAcquiredAt = Clock.currTime();
+				if (brokerExpiry <= brokerAcquiredAt) {
+					throw new SharePointAuthenticationException("SharePoint SSO access token has expired");
+				}
+				SysTime brokerRenewalTime = brokerExpiry - brokerAcquiredAt > dur!"seconds"(60) ? brokerExpiry - dur!"seconds"(60) : brokerExpiry;
+				appConfig.sharePointTokens[cacheKey] = ApplicationConfig.SharePointToken(brokerAuthorization, brokerRenewalTime);
+				if (debugLogging) {
+					addLogEntry("SharePoint access token acquired via SSO for " ~ resource, ["debug"]);
+					addLogEntry("SharePoint OAuth2 Access Token Valid Until (Local): " ~ to!string(brokerExpiry) ~ " for " ~ resource, ["debug"]);
+					addLogEntry("SharePoint OAuth2 Access Token Renewal Threshold (Local): " ~ to!string(brokerRenewalTime) ~ " for " ~ resource, ["debug"]);
+				}
+				return brokerAuthorization;
+			}
+
+			const(char)[] currentRefreshToken = appConfig.refreshToken.empty ? refreshToken : appConfig.refreshToken;
+			if (currentRefreshToken.empty) {
+				throw new SharePointAuthenticationException("No refresh token available for SharePoint resource authentication");
+			}
+
+			string postData = "client_id=" ~ encodeComponent(clientId) ~
+				"&grant_type=refresh_token&refresh_token=" ~ encodeComponent(to!string(currentRefreshToken)) ~
+				"&scope=" ~ encodeComponent(resource ~ "/" ~ permission) ~
+				"&redirect_uri=" ~ encodeComponent(redirectUrl);
+
+			// Use a separate transport: the active download or upload engine may already
+			// own callbacks, a file descriptor and an incremental upload hash.
+			auto tokenEngine = new CurlEngine();
+			scope(exit) object.destroy(tokenEngine);
+			initialiseCurlEngine(tokenEngine);
+			tokenEngine.connect(HTTP.Method.post, tokenUrl);
+			tokenEngine.disableRedirectsForRequest();
+			tokenEngine.setContent("application/x-www-form-urlencoded", postData);
+			if (debugLogging) {addLogEntry("Requesting SharePoint access token for " ~ resource ~ " (" ~ permission ~ ")", ["debug"]);}
+			CurlResponse tokenResponse;
+			try {
+				tokenResponse = tokenEngine.execute();
+			} catch (CurlException exception) {
+				throw new SharePointAuthenticationException("Unable to contact the SharePoint resource token endpoint");
+			}
+			auto data = tokenResponse.json();
+			if (tokenResponse.statusLine.code != 200 || data.type != JSONType.object) {
+				string reason = "SharePoint token acquisition failed (HTTP " ~ to!string(tokenResponse.statusLine.code) ~ ")";
+				// Return only numeric Entra error codes, not the raw token response.
+				if (data.type == JSONType.object && ("error_codes" in data) && data["error_codes"].type == JSONType.array) {
+					foreach (const JSONValue code; data["error_codes"].array) {
+						if (code.type == JSONType.integer) reason ~= " AADSTS" ~ to!string(code.integer);
+					}
+				}
+				throw new SharePointAuthenticationException(reason ~ "; verify SharePoint delegated permission and consent");
+			}
+			if (!("access_token" in data) || data["access_token"].type != JSONType.string ||
+				data["access_token"].str.empty || !("token_type" in data) ||
+				data["token_type"].type != JSONType.string || data["token_type"].str.toLower() != "bearer" ||
+				!("expires_in" in data) || data["expires_in"].type != JSONType.integer || data["expires_in"].integer <= 0) {
+				throw new SharePointAuthenticationException("Invalid SharePoint resource token response");
+			}
+			string authorization = "bearer " ~ strip(data["access_token"].str);
+			if (authorization == "bearer " || canFind(authorization, '\r') || canFind(authorization, '\n')) {
+				throw new SharePointAuthenticationException("Invalid SharePoint bearer credential");
+			}
+			observeTokenScopes(data, "OAuth SharePoint", false);
+			// Renew a little before expiry, independently of the Graph token. Do not
+			// replace the existing refresh-token file during this resource-specific flow.
+			long lifetime = data["expires_in"].integer;
+			SysTime acquiredAt = Clock.currTime();
+			SysTime expiry = acquiredAt + dur!"seconds"(lifetime);
+			SysTime renewalTime = acquiredAt + dur!"seconds"(lifetime > 60 ? lifetime - 60 : lifetime);
+			appConfig.sharePointTokens[cacheKey] = ApplicationConfig.SharePointToken(authorization, renewalTime);
+			if (debugLogging) {
+				addLogEntry("SharePoint access token acquired for " ~ resource, ["debug"]);
+				addLogEntry("SharePoint OAuth2 Access Token Valid Until (Local): " ~ to!string(expiry) ~ " for " ~ resource, ["debug"]);
+				addLogEntry("SharePoint OAuth2 Access Token Renewal Threshold (Local): " ~ to!string(renewalTime) ~ " for " ~ resource, ["debug"]);
+			}
+			return authorization;
+		}
+	}
+
 	private void connect(HTTP.Method method, const(char)[] url, bool skipToken, CurlResponse response, string[string] requestHeaders=null) {
 		// If we are debug logging, output the URL being accessed and the HTTP method being used to access that URL
 		if (debugLogging) {addLogEntry("HTTP " ~ to!string(method) ~ " request to URL: " ~ to!string(url), ["debug"]);}
 
 		// Check access token first in case the request is overridden
 		if (!skipToken) addAccessTokenHeader(&requestHeaders);
+		// The only skip-token GET/PUT/DELETE transfer call sites are the existing
+		// upload-session operations. Leave pre-authenticated and Personal URLs alone.
+		string sharePointAuthorization;
+		if (skipToken && (method == HTTP.Method.get || method == HTTP.Method.put || method == HTTP.Method.del)) {
+			sharePointAuthorization = getSharePointTransferAuthorization(to!string(url));
+			if (!sharePointAuthorization.empty) requestHeaders["Authorization"] = sharePointAuthorization;
+		}
 		curlEngine.setResponseHolder(response);
+		if (!sharePointAuthorization.empty) curlEngine.disableRedirectsForRequest();
 		foreach(k, v; requestHeaders) {
 			curlEngine.addRequestHeader(k, v);
 		}
@@ -2578,7 +2826,8 @@ class OneDriveApi {
 			// contaminate a resumable partial before a transient retry.
 			auto result = curlEngine.download(
 				downloadFilename,
-				(int httpStatusCode) => isSuccessfulDownloadResponseCode(httpStatusCode)
+				(int httpStatusCode) => isSuccessfulDownloadResponseCode(httpStatusCode),
+				(string redirectUrl) => getSharePointTransferAuthorization(redirectUrl)
 			);
 			if (result !is null) {
 				if (debugLogging) {
@@ -2866,7 +3115,8 @@ class OneDriveApi {
 					}
 
 					// Check http response code, raise a OneDriveException if the operation was not successfully performed
-					if (checkHttpResponseCode(response.statusLine.code)) {
+					if (checkHttpResponseCode(response.statusLine.code) ||
+						(response.rejectRedirect && response.statusLine.code >= 300 && response.statusLine.code < 400)) {
 						// 'curl' on platforms like Ubuntu does not reliably provide the 'http.statusLine.reason' when using HTTP/2
 						// This is a curl bug, but because Ubuntu uses old packages and never updates them, we are stuck with working around this bug
 						if (response.statusLine.reason.length == 0) {
@@ -3028,6 +3278,10 @@ class OneDriveApi {
 				}
 
 			// A OneDrive API exception was thrown
+			} catch (SharePointAuthenticationException exception) {
+				// Token-endpoint errors must retain their own diagnostic, rather than
+				// being rewritten using the incomplete transfer response.
+				throw exception;
 			} catch (OneDriveException exception) {
 				// https://developer.overdrive.com/docs/reference-guide
 				// https://learn.microsoft.com/en-us/onedrive/developer/rest-api/concepts/errors?view=odsp-graph-online

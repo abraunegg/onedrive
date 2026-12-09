@@ -5,6 +5,43 @@ This folder now supports a two-pass CI model:
 1. Run the primary E2E suite normally using `ci/e2e/run.py`
 2. Parse `results.json` and automatically rerun only failed cases/scenarios with debug enabled using `ci/e2e/rerun_failures.py`
 
+## Entra ID transfer authentication profiles
+
+`e2e-business-entra.yaml` and `e2e-sharepoint-entra.yaml` run the same
+`run.py` suite as Business and SharePoint respectively. They retain the
+existing `E2E_TARGET` values (`business` and `sharepoint`) so account-specific
+case assertions, debug reruns and cleanup remain unchanged. The existing
+`E2E_ACCOUNT_LABEL` and PR-summary `--heading` distinguish the profiles.
+
+Create the GitHub environments `e2e-business-entra` and `e2e-sharepoint-entra`.
+Provide `APPLICATION_ID_ENTRA` and `REFRESH_TOKEN_BUSINESS_ENTRA` to both
+(environments may hold the same dedicated account credentials). Provide
+`SHAREPOINT_DRIVEID_ENTRA` to the SharePoint environment only. The refresh token
+must be obtained using the designated application ID. Configure the tenant's
+application-specific SharePoint pre-authentication Deny rule for that same ID.
+Do not change the legacy profiles or their credentials. Use dedicated test data:
+the harness permanently deletes content during account cleanup. The Business
+profile must use a dedicated OneDrive and the SharePoint profile a dedicated
+document library, not a library used by the existing SharePoint workflow.
+
+The workflows reuse the existing `config.sharepoint` base-config seed, which
+is prepended to generated configs regardless of `E2E_TARGET`. For Business it
+contains only `application_id`; for SharePoint it also contains `drive_id`.
+Both use the default Global authority to avoid overriding the independent Azure
+configuration permutations in TC0019. No testcase is selected out or duplicated.
+
+TC0081 builds and executes historical v2.5.5 against the online account to
+create, mutate and settle an authentic historical database checkpoint. DB-0001
+uses the current binary in an isolated fresh-client configuration to verify
+remote content and item identities before upgrading the historical database.
+This avoids requiring the historical binary to support the new SharePoint
+transfer authentication mechanism under the Deny rule. The existing content,
+identity, database upgrade, repeatability and recovery assertions remain
+applicable to both legacy and Entra profiles; failures remain visible in the
+normal gate. Live validation of the new profiles requires the configured
+secrets and tenant policy.
+
+
 ## TC0002 — `sync_list` rule-processing contract
 
 TC0002's **primary objective** is to establish that the client reads and applies
@@ -87,6 +124,22 @@ TC0019 checks that valid `local_first + mirror_local_state` configuration is
 TC0064. This is distinct from TC0088, which validates mandatory resync
 transitions and exit status `78` rather than incompatible startup options.
 
+### Azure and National Cloud configuration resolution
+
+OC-0075–OC-0091 extend TC0019 to 91 scenarios. They exercise global defaults
+(omitted and empty options), explicit global tenant selection, USL4, USL5,
+DE and CN with a synthetic tenant ID, all four National Clouds with omitted
+or empty tenant IDs, and the existing unsupported-endpoint global fallback.
+Each scenario checks both effective Azure configuration values and exactly
+one instance of each resolved Azure authentication endpoint and SharePoint
+DNS suffix against independent expected values. Rejections must report the
+specific missing-tenant diagnostic. The existing startup-only execution and
+local-state checks apply; the new scenarios additionally verify that the
+isolated refresh token is unchanged. The result matrix records expected and
+observed values. These are configuration checks, not live sovereign-cloud
+authentication, OAuth scope issuance or transfer tests. The harness retains
+its ordinary authentication preflight requirements.
+
 ## Primary run
 
 ```bash
@@ -146,6 +199,24 @@ suite fails. If a refresh token or symbolic link is found in the artifact tree,
 the upload is blocked; the workflow also explicitly excludes `refresh_token`
 filenames as a separate safeguard. Do not add a test that writes authentication
 files under the published logs/state directories.
+
+## TC0086 — HTTPS transfer credential redaction
+
+TC0086 retains the authenticated text probe and adds a 21 MiB upload with
+10 MiB fragments, followed by an independent download-only sync with a fresh
+configuration and database. Both files must match their original SHA-256
+hashes. Both phases capture HTTPS diagnostics in memory and check the existing
+OAuth assertions plus URL `tempauth` and `access_token` parameters before
+publishing artifacts. If exposure is detected, the phase transcript is withheld;
+metadata and failure messages contain no credential values.
+
+The upload and download metadata each record `tempauth_observation` as PASS,
+FAIL or NOT EXERCISED, and whether an application-level redacted URL was seen.
+Absence of a legacy URL credential is not evidence of legacy redaction; review
+these observations across the legacy Business and SharePoint profiles. Entra
+profiles additionally require SharePoint resource authentication in both phases.
+The existing Authorization and HTTPS diagnostic assertions apply to both phases.
+No new testcase, account profile or credential is required.
 
 ## Issue #3970 — upload-only local filesystem immutability (Phase A)
 

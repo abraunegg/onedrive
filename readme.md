@@ -83,7 +83,7 @@ Sponsorship is entirely optional and does not alter access to the software, proj
 
 * Standard OAuth2 Native Client Authorisation Flow (default), supporting browser-based login, multi-factor authentication (MFA), and modern Microsoft account security requirements.
 * OAuth2 Device Authorisation Flow for Microsoft Entra ID accounts, ideal for headless systems, servers, and terminal-only environments.
-* Intune Single Sign-On (SSO) using the Microsoft Identity Device Broker (IDB) via D-Bus, enabling seamless enterprise authentication without manual credential entry.
+* Microsoft Entra ID Single Sign-On (SSO) using compatible D-Bus identity brokers, including Microsoft Intune and Himmelblau, enabling seamless enterprise authentication.
 
 ### Performance, Efficiency & Resource Management
 
@@ -95,7 +95,7 @@ Sponsorship is entirely optional and does not alter access to the software, proj
 
 * libnotify desktop notifications for sync events, warnings, and errors.
 * Registers the OneDrive folder as a sidebar location in supported file managers, complete with a distinctive icon.
-* Works seamlessly in GUI and headless/server environments. A GUI is only required for Intune SSO, notifications, and sidebar integration; all other features function without graphical support.
+* Works seamlessly in GUI and headless/server environments. Broker-based SSO may require a graphical login session, depending on the identity broker and authentication state. Desktop notifications and sidebar integration require a graphical environment; other features function without graphical support.
 
 
 ## What's missing
