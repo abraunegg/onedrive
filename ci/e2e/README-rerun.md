@@ -30,13 +30,16 @@ contains only `application_id`; for SharePoint it also contains `drive_id`.
 Both use the default Global authority to avoid overriding the independent Azure
 configuration permutations in TC0019. No testcase is selected out or duplicated.
 
-TC0081 builds and executes historical v2.5.5 against the online account,
-including a fresh-client download. That binary predates the new SharePoint
-transfer authentication mechanism, so this scenario may fail under the Deny
-rule. Its existing assertions are intentionally unchanged; a failure remains
-visible in the normal gate. The legacy profiles retain historical upgrade
-coverage. Live validation of the new profiles requires the configured secrets
-and tenant policy.
+TC0081 builds and executes historical v2.5.5 against the online account to
+create, mutate and settle an authentic historical database checkpoint. DB-0001
+uses the current binary in an isolated fresh-client configuration to verify
+remote content and item identities before upgrading the historical database.
+This avoids requiring the historical binary to support the new SharePoint
+transfer authentication mechanism under the Deny rule. The existing content,
+identity, database upgrade, repeatability and recovery assertions remain
+applicable to both legacy and Entra profiles; failures remain visible in the
+normal gate. Live validation of the new profiles requires the configured
+secrets and tenant policy.
 
 
 ## TC0002 — `sync_list` rule-processing contract

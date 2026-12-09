@@ -648,6 +648,17 @@ class OneDriveApi {
 		response = null;
 	}
 
+	// Explicit read-only Graph scopes for both silent and interactive broker requests.
+	// A null list retains the broker's existing read-write request.
+	private string[] graphBrokerScopes() {
+		if (appConfig.getValueBool("read_only_auth_scope")) {
+			if (debugLogging) {addLogEntry("SSO Graph requested scopes: Files.Read Files.Read.All Sites.Read.All", ["debug"]);}
+			return ["Files.Read", "Files.Read.All", "Sites.Read.All"];
+		}
+		if (debugLogging) {addLogEntry("SSO Graph requested scopes: Files.ReadWrite Files.ReadWrite.All Sites.ReadWrite.All", ["debug"]);}
+		return null;
+	}
+
 	// Authenticate this client against Microsoft OneDrive API using one of the 3 authentication methods this client supports
 	bool authorise() {
 		// Set this function name
@@ -671,7 +682,7 @@ class OneDriveApi {
 			// Do we have a saved account file?
 			if (!exists(appConfig.intuneAccountDetailsFilePath)) {
 				// No file exists locally
-				auto intuneAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
+				auto intuneAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl, graphBrokerScopes());
 				JSONValue intuneBrokerJSONData = intuneAuthResult.brokerTokenResponse;
 
 				// Is the response JSON data valid?
@@ -713,7 +724,7 @@ class OneDriveApi {
 						return authorise();
 					} else {
 						// We have loaded some Intune Account details, try and use them
-						auto intuneAuthResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl);
+						auto intuneAuthResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl, graphBrokerScopes());
 						JSONValue intuneBrokerJSONData = intuneAuthResult.brokerTokenResponse;
 						// Is the JSON data valid?
 						if ((intuneBrokerJSONData.type() == JSONType.object)) {
@@ -730,7 +741,7 @@ class OneDriveApi {
 								// Broker 3.x can return an error payload for silent auth even when account details are valid.
 								// Fall back to the interactive broker flow rather than hard failing.
 								if (debugLogging) {addLogEntry("Cached SSO silent authentication failed or returned an incomplete broker token response - falling back to interactive SSO authentication", ["debug"]);}
-								auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
+								auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl, graphBrokerScopes());
 								JSONValue interactiveBrokerJSONData = interactiveAuthResult.brokerTokenResponse;
 								if ((interactiveBrokerJSONData.type() == JSONType.object)) {
 									if ((hasAccessTokenData(interactiveBrokerJSONData)) && (hasUsableIntuneAccountData(interactiveBrokerJSONData)) && (hasExpiresOn(interactiveBrokerJSONData))) {
@@ -1140,8 +1151,85 @@ class OneDriveApi {
 		return "";
 	}
 
+	// Inspect scope metadata only; never decode or log a bearer token or broker response.
+	// Brokers may return the scope list as a string or an array. Missing or malformed
+	// metadata is not evidence that a token has read-only permissions.
+	private string[] observeTokenScopes(const ref JSONValue data, string resource, bool broker) {
+		string[] observed;
+		bool malformed = false;
+		if (data.type == JSONType.object) {
+			string[] fields = broker ? ["grantedScopes", "scope", "scopes"] : ["scope"];
+			foreach (field; fields) {
+				if (!(field in data)) continue;
+				auto value = data[field];
+				if (value.type == JSONType.string) {
+					observed ~= value.str.split();
+				} else if (value.type == JSONType.array) {
+					foreach (const JSONValue entry; value.array) {
+						if (entry.type != JSONType.string) { malformed = true; break; }
+						observed ~= entry.str.split();
+					}
+				} else {
+					malformed = true;
+				}
+			}
+		}
+		// Restrict diagnostic output to short, scope-shaped identifiers, not arbitrary JSON.
+		foreach (name; observed) {
+			if (name.empty || name.length > 160) { malformed = true; break; }
+			foreach (char c; name) {
+				if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+					(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ':' || c == '/')) {
+					malformed = true;
+					break;
+				}
+			}
+		}
+		if (malformed || observed.empty) {
+			if (debugLogging) {addLogEntry(resource ~ " returned scope metadata: unavailable or invalid", ["debug"]);}
+			return null;
+		}
+		if (debugLogging) {addLogEntry(resource ~ " returned scope metadata: " ~ observed.join(" "), ["debug"]);}
+		return observed;
+	}
+
+	// Apply read-only Graph enforcement before installing a broker access token.
+	// Do not accept unknown or broader permissions as proof of read-only access.
+	private void validateGraphBrokerScopes(const ref JSONValue data) {
+		auto observed = observeTokenScopes(data, "SSO Graph", true);
+		if (!appConfig.getValueBool("read_only_auth_scope")) return;
+		bool hasReadScope = false;
+		bool permitted = !observed.empty;
+		foreach (name; observed) {
+			string permission = name.toLower();
+			foreach (endpoint; [appConfig.globalGraphEndpoint, appConfig.usl4GraphEndpoint,
+				appConfig.usl5GraphEndpoint, appConfig.deGraphEndpoint, appConfig.cnGraphEndpoint]) {
+				if (permission.startsWith(endpoint ~ "/")) {
+					permission = permission[endpoint.length + 1 .. $];
+					break;
+				}
+			}
+			switch (permission) {
+				case "files.read", "files.read.all", "sites.read.all":
+					hasReadScope = true;
+					break;
+				case "openid", "profile", "email", "offline_access", "user.read":
+					break;
+				default:
+					permitted = false;
+					break;
+			}
+		}
+		if (!permitted || !hasReadScope) {
+			addLogEntry("ERROR: Unable to verify read-only SSO Graph authentication scopes; existing consent or missing scope metadata may require investigation");
+			releaseCurlEngine();
+			forceExit();
+		}
+	}
+
 	// Process Intune JSON response data
 	void processIntuneResponse(JSONValue intuneBrokerJSONData) {
+		validateGraphBrokerScopes(intuneBrokerJSONData);
 		// Set this function name
 		string thisFunctionName = format("%s.%s", strip(__MODULE__) , strip(getFunctionName!({})));
 
@@ -2215,7 +2303,7 @@ class OneDriveApi {
 		// Has the client been configured to use Intune SSO via Microsoft Identity Broker (microsoft-identity-broker) dbus session
 		if (appConfig.getValueBool("use_intune_sso")) {
 			// The client is configured to use Intune SSO via Microsoft Identity Broker dbus session
-			auto intuneAuthResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl);
+			auto intuneAuthResult = acquire_token_silently(appConfig.intuneAccountDetails, clientId, redirectUrl, authUrl, graphBrokerScopes());
 			JSONValue intuneBrokerJSONData = intuneAuthResult.brokerTokenResponse;
 			// Is the JSON data valid?
 			if ((intuneBrokerJSONData.type() == JSONType.object)) {
@@ -2229,7 +2317,7 @@ class OneDriveApi {
 				} else {
 					// Broker 3.x can return an error payload for silent renewal; fall back to interactive broker auth.
 					if (debugLogging) {addLogEntry("Silent SSO access token renewal failed or returned an incomplete broker token response - falling back to interactive SSO authentication", ["debug"]);}
-					auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl);
+					auto interactiveAuthResult = acquire_token_interactive(clientId, redirectUrl, authUrl, graphBrokerScopes());
 					JSONValue interactiveBrokerJSONData = interactiveAuthResult.brokerTokenResponse;
 					if ((interactiveBrokerJSONData.type() == JSONType.object)) {
 						if ((hasAccessTokenData(interactiveBrokerJSONData)) && (hasUsableIntuneAccountData(interactiveBrokerJSONData)) && (hasExpiresOn(interactiveBrokerJSONData))) {
@@ -2308,6 +2396,7 @@ class OneDriveApi {
 				if (brokerAuthorization == "bearer " || canFind(brokerAuthorization, '\r') || canFind(brokerAuthorization, '\n') || brokerAuthorization == appConfig.accessToken) {
 					throw new SharePointAuthenticationException("Invalid SharePoint SSO bearer credential");
 				}
+				observeTokenScopes(brokerData, "SSO SharePoint", true);
 				// Broker expiry is an absolute Unix timestamp in milliseconds.
 				SysTime brokerExpiry = SysTime.fromUnixTime(brokerData["expiresOn"].integer / 1000);
 				SysTime brokerAcquiredAt = Clock.currTime();
@@ -2370,6 +2459,7 @@ class OneDriveApi {
 			if (authorization == "bearer " || canFind(authorization, '\r') || canFind(authorization, '\n')) {
 				throw new SharePointAuthenticationException("Invalid SharePoint bearer credential");
 			}
+			observeTokenScopes(data, "OAuth SharePoint", false);
 			// Renew a little before expiry, independently of the Graph token. Do not
 			// replace the existing refresh-token file during this resource-specific flow.
 			long lifetime = data["expires_in"].integer;
