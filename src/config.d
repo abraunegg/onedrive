@@ -130,18 +130,23 @@ class ApplicationConfig {
 	// - Global & Default
 	immutable string globalAuthEndpoint = "https://login.microsoftonline.com";
 	immutable string globalGraphEndpoint = "https://graph.microsoft.com";
+	immutable string globalSharePointDomainSuffix = ".sharepoint.com";
 	// - US Government L4
 	immutable string usl4AuthEndpoint = "https://login.microsoftonline.us";
 	immutable string usl4GraphEndpoint = "https://graph.microsoft.us";
+	immutable string usl4SharePointDomainSuffix = ".sharepoint.us";
 	// - US Government L5
 	immutable string usl5AuthEndpoint = "https://login.microsoftonline.us";
 	immutable string usl5GraphEndpoint = "https://dod-graph.microsoft.us";
+	immutable string usl5SharePointDomainSuffix = ".sharepoint-mil.us";
 	// - Germany
 	immutable string deAuthEndpoint = "https://login.microsoftonline.de";
 	immutable string deGraphEndpoint = "https://graph.microsoft.de";
+	immutable string deSharePointDomainSuffix = ".sharepoint.de";
 	// - China
 	immutable string cnAuthEndpoint = "https://login.chinacloudapi.cn";
 	immutable string cnGraphEndpoint = "https://microsoftgraph.chinacloudapi.cn";
+	immutable string cnSharePointDomainSuffix = ".sharepoint.cn";
 	
 	// Application Version
 	immutable string applicationVersion = "onedrive " ~ strip(import("version"));
@@ -163,6 +168,13 @@ class ApplicationConfig {
 	string refreshTokenFilePath = "";
 	// Store the accessTokenExpiration for use within the application
 	SysTime accessTokenExpiration;
+	// Runtime-only SharePoint bearer cache, scoped to this application/account.
+	// Access is serialized by the OneDriveApi resource-token acquisition path.
+	struct SharePointToken {
+		string authorization;
+		SysTime expiry;
+	}
+	SharePointToken[string] sharePointTokens;
 	// Store the 'session_upload.UNIQUE_STRING' file path
 	string uploadSessionFilePath = "";
 	// Store the 'resume_download.UNIQUE_STRING' file path
@@ -808,6 +820,18 @@ class ApplicationConfig {
 			case "CN": return cnAuthEndpoint;
 			case "": return globalAuthEndpoint;
 			default: return globalAuthEndpoint;
+		}
+	}
+
+	// Use the same cloud selection as the existing Microsoft authentication endpoints.
+	string getConfiguredSharePointDomainSuffix() {
+		switch (getValueString("azure_ad_endpoint")) {
+			case "USL4": return usl4SharePointDomainSuffix;
+			case "USL5": return usl5SharePointDomainSuffix;
+			case "DE": return deSharePointDomainSuffix;
+			case "CN": return cnSharePointDomainSuffix;
+			case "": return globalSharePointDomainSuffix;
+			default: return globalSharePointDomainSuffix;
 		}
 	}
 
@@ -1845,6 +1869,8 @@ class ApplicationConfig {
 		addLogEntry("Config option 'application_id'                = " ~ getValueString("application_id"));
 		addLogEntry("Config option 'azure_ad_endpoint'             = " ~ getValueString("azure_ad_endpoint"));
 		addLogEntry("Config option 'azure_tenant_id'               = " ~ getValueString("azure_tenant_id"));
+		addLogEntry("Configured Azure Authentication Endpoint      = " ~ getConfiguredMicrosoftAuthEndpoint());
+		addLogEntry("Configured SharePoint DNS Suffix              = " ~ getConfiguredSharePointDomainSuffix());
 		addLogEntry("Config option 'user_agent'                    = " ~ getValueString("user_agent"));
 		addLogEntry("Config option 'force_http_11'                 = " ~ to!string(getValueBool("force_http_11")));
 		addLogEntry("Config option 'debug_https'                   = " ~ to!string(getValueBool("debug_https")));

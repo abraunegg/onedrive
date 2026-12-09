@@ -458,22 +458,22 @@ class TestCase0081HistoricalDatabaseUpgradeValidation(E2ETestCase):
         context.ensure_refresh_token_available()
 
         main_root = case_work_dir / "syncroot-main"
-        legacy_verify_root = case_work_dir / "syncroot-legacy-verify"
+        pre_upgrade_verify_root = case_work_dir / "syncroot-pre-upgrade-verify"
         current_verify_root = case_work_dir / "syncroot-current-verify"
         conf_main = case_work_dir / "conf-main"
-        conf_legacy_verify = case_work_dir / "conf-legacy-verify"
+        conf_pre_upgrade_verify = case_work_dir / "conf-pre-upgrade-verify"
         conf_current_verify = case_work_dir / "conf-current-verify"
 
         reset_directory(main_root)
-        reset_directory(legacy_verify_root)
+        reset_directory(pre_upgrade_verify_root)
         reset_directory(current_verify_root)
 
         config_text_main = f'sync_dir = "{main_root}"\n'
-        config_text_legacy_verify = f'sync_dir = "{legacy_verify_root}"\n'
+        config_text_pre_upgrade_verify = f'sync_dir = "{pre_upgrade_verify_root}"\n'
         config_text_current_verify = f'sync_dir = "{current_verify_root}"\n'
 
         context.prepare_minimal_config_dir(conf_main, config_text_main)
-        context.prepare_minimal_config_dir(conf_legacy_verify, config_text_legacy_verify)
+        context.prepare_minimal_config_dir(conf_pre_upgrade_verify, config_text_pre_upgrade_verify)
         context.prepare_minimal_config_dir(conf_current_verify, config_text_current_verify)
 
         root_name = f"ZZ_E2E_TC0081_{context.run_id}_{os.getpid()}"
@@ -490,8 +490,8 @@ class TestCase0081HistoricalDatabaseUpgradeValidation(E2ETestCase):
             "root_name": root_name,
             "main_root": str(main_root),
             "main_conf": str(conf_main),
-            "legacy_verify_root": str(legacy_verify_root),
-            "legacy_verify_conf": str(conf_legacy_verify),
+            "pre_upgrade_verify_root": str(pre_upgrade_verify_root),
+            "pre_upgrade_verify_conf": str(conf_pre_upgrade_verify),
             "current_verify_root": str(current_verify_root),
             "current_verify_conf": str(conf_current_verify),
         }
@@ -653,32 +653,34 @@ class TestCase0081HistoricalDatabaseUpgradeValidation(E2ETestCase):
                 details=details,
             )
 
-        legacy_verify_stdout = case_log_dir / "db0001_legacy_verify_stdout.log"
-        legacy_verify_stderr = case_log_dir / "db0001_legacy_verify_stderr.log"
-        artifacts.extend([str(legacy_verify_stdout), str(legacy_verify_stderr)])
-        legacy_verify_error, legacy_remote_identities, legacy_verify_rc = self._verify_remote_tree(
+        # Verify the historical checkpoint with the current binary in isolated state.
+        # The legacy binary need not support current remote download authentication.
+        pre_upgrade_verify_stdout = case_log_dir / "db0001_pre_upgrade_verify_stdout.log"
+        pre_upgrade_verify_stderr = case_log_dir / "db0001_pre_upgrade_verify_stderr.log"
+        artifacts.extend([str(pre_upgrade_verify_stdout), str(pre_upgrade_verify_stderr)])
+        pre_upgrade_verify_error, pre_upgrade_remote_identities, pre_upgrade_verify_rc = self._verify_remote_tree(
             context=context,
-            binary=str(legacy_bin),
-            label="DB-0001 legacy fresh-client remote verification",
+            binary=context.onedrive_bin,
+            label="DB-0001 current fresh-client pre-upgrade remote verification",
             root_name=root_name,
-            verify_root=legacy_verify_root,
-            verify_conf=conf_legacy_verify,
+            verify_root=pre_upgrade_verify_root,
+            verify_conf=conf_pre_upgrade_verify,
             expected_snapshot=expected_snapshot,
-            stdout_file=legacy_verify_stdout,
-            stderr_file=legacy_verify_stderr,
+            stdout_file=pre_upgrade_verify_stdout,
+            stderr_file=pre_upgrade_verify_stderr,
         )
-        details["db0001_verify_returncode"] = legacy_verify_rc
-        if legacy_verify_error or legacy_remote_identities is None:
+        details["db0001_verify_returncode"] = pre_upgrade_verify_rc
+        if pre_upgrade_verify_error or pre_upgrade_remote_identities is None:
             self.write_metadata(metadata_file, details)
             return self.fail_result(
-                reason=legacy_verify_error or "DB-0001 legacy remote verification failed",
+                reason=pre_upgrade_verify_error or "DB-0001 current pre-upgrade remote verification failed",
                 artifacts=artifacts,
                 details=details,
             )
 
-        if self._identity_core(legacy_remote_identities, context.e2e_target) != self._identity_core(legacy_identity_map, context.e2e_target):
+        if self._identity_core(pre_upgrade_remote_identities, context.e2e_target) != self._identity_core(legacy_identity_map, context.e2e_target):
             details["db0001_main_identities"] = legacy_identity_map
-            details["db0001_verify_identities"] = legacy_remote_identities
+            details["db0001_verify_identities"] = pre_upgrade_remote_identities
             self.write_metadata(metadata_file, details)
             return self.fail_result(
                 reason="DB-0001 historical main and fresh verification clients disagree on remote item identities",

@@ -156,6 +156,7 @@ eis
 ele
 endinaness
 enduml
+entra
 Entra
 envp
 eopkg
@@ -189,6 +190,7 @@ FFFD
 fhandler
 flto
 fno
+followlocation
 forw
 fpstate
 fracsec

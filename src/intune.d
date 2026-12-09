@@ -214,23 +214,30 @@ string extract_username_from_account_json(string accountJson) {
 	return "";
 }
 
-string build_interactive_auth_request(string clientId, string redirectURI, string authority) {
+// Keep the existing read-write Graph request byte-for-byte unchanged by default.
+private string brokerRequestedScopesJson(string[] requestedScopes) {
+	return requestedScopes.length == 0 ? `[
+	  "Files.ReadWrite",
+	  "Files.ReadWrite.All",
+	  "Sites.ReadWrite.All"
+	]` : JSONValue(requestedScopes).toString();
+}
+
+string build_interactive_auth_request(string clientId, string redirectURI, string authority, string[] requestedScopes = null) {
 	return format(`{
   "authParameters": {
 	"clientId": "%s",
 	"redirectUri": "%s",
 	"authority": "%s",
-	"requestedScopes": [
-	  "Files.ReadWrite",
-	  "Files.ReadWrite.All",
-	  "Sites.ReadWrite.All"
-	]
+	"requestedScopes": %s
   }
-}`, clientId, redirectURI, authority);
+}`, clientId, redirectURI, authority, brokerRequestedScopesJson(requestedScopes));
 }
 
-string build_silent_auth_request(string accountJson, string clientId, string redirectURI, string authority) {
+string build_silent_auth_request(string accountJson, string clientId, string redirectURI, string authority, string[] requestedScopes = null) {
 	string username = extract_username_from_account_json(accountJson);
+
+	string scopesJson = brokerRequestedScopesJson(requestedScopes);
 
 	string requestJson = format(`{
   "authParameters": {
@@ -238,17 +245,14 @@ string build_silent_auth_request(string accountJson, string clientId, string red
 	"redirectUri": "%s",
 	"authority": "%s",
 	"authorizationType": %s,
-	"requestedScopes": [
-	  "Files.ReadWrite",
-	  "Files.ReadWrite.All",
-	  "Sites.ReadWrite.All"
-	],
+	"requestedScopes": %s,
 	"additionalQueryParametersForAuthorization": {},
 	"uxContextHandle": -1`,
 		clientId,
 		redirectURI,
 		authority,
-		AUTHORIZATION_TYPE_CACHED_REFRESH_TOKEN
+		AUTHORIZATION_TYPE_CACHED_REFRESH_TOKEN,
+		scopesJson
 	);
 
 	if (!accountJson.empty) {
@@ -473,13 +477,13 @@ string get_first_broker_account_json(string clientId) {
 
 
 // Perform silent authentication via D-Bus using the Microsoft Identity Broker
-AuthResult acquire_token_silently(string accountJson, string clientId, string redirectURI = DEFAULT_REDIRECT_URI, string authority = DEFAULT_AUTHORITY) {
+AuthResult acquire_token_silently(string accountJson, string clientId, string redirectURI = DEFAULT_REDIRECT_URI, string authority = DEFAULT_AUTHORITY, string[] requestedScopes = null) {
 	AuthResult result;
 
 	version (linux) {
 		BrokerCallResult brokerResult = call_broker_method(
 			"acquireTokenSilently",
-			build_silent_auth_request(accountJson, clientId, redirectURI, authority),
+			build_silent_auth_request(accountJson, clientId, redirectURI, authority, requestedScopes),
 			10000
 		);
 
@@ -508,7 +512,7 @@ AuthResult acquire_token_silently(string accountJson, string clientId, string re
 }
 
 // Initiate interactive authentication via D-Bus using the Microsoft Identity Broker
-AuthResult acquire_token_interactive(string clientId, string redirectURI = DEFAULT_REDIRECT_URI, string authority = DEFAULT_AUTHORITY) {
+AuthResult acquire_token_interactive(string clientId, string redirectURI = DEFAULT_REDIRECT_URI, string authority = DEFAULT_AUTHORITY, string[] requestedScopes = null) {
 	AuthResult result;
 
 	version (linux) {
@@ -529,7 +533,7 @@ AuthResult acquire_token_interactive(string clientId, string redirectURI = DEFAU
 				addLogEntry("Broker returned at least one cached account; attempting silent auth first", ["debug"]);
 			}
 
-			AuthResult silentResult = acquire_token_silently(brokerAccountJson, clientId, redirectURI, authority);
+			AuthResult silentResult = acquire_token_silently(brokerAccountJson, clientId, redirectURI, authority, requestedScopes);
 
 			if (silentResult.brokerTokenResponse.type != JSONType.null_) {
 				if (broker_token_response_has_error(silentResult.brokerTokenResponse)) {
@@ -555,7 +559,7 @@ AuthResult acquire_token_interactive(string clientId, string redirectURI = DEFAU
 
 		BrokerCallResult brokerResult = call_broker_method(
 			"acquireTokenInteractively",
-			build_interactive_auth_request(clientId, redirectURI, authority),
+			build_interactive_auth_request(clientId, redirectURI, authority, requestedScopes),
 			60000
 		);
 
