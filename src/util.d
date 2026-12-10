@@ -54,6 +54,10 @@ __gshared bool exitHandlerTriggered = false;
 // Global flag to indicate file transfers are occurring
 __gshared bool fileTransferInProgress = false;
 
+// Application exit code used when large-delete protection requires explicit user authorisation.
+// Use the traditional EX_NOPERM status value so callers can prevent an automatic restart.
+const int EXIT_BIG_DELETE_DETECTED = 77;
+
 // Application exit code used when the local state requires a mandatory --resync.
 // Use the traditional EX_CONFIG status value so callers can distinguish it from a generic failure.
 const int EXIT_RESYNC_REQUIRED = 78;

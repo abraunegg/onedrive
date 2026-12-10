@@ -13059,7 +13059,7 @@ class SyncEngine {
 						addLogEntry("ERROR: To delete a large volume of data use --force or increase the config value 'classify_as_big_delete' to a larger value");
 
 						// Must exit here to preserve data on online , allow logging to be done
-						forceExit();
+						forceExit(EXIT_BIG_DELETE_DETECTED);
 					}
 				}
 
