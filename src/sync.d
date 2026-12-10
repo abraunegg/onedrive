@@ -306,14 +306,18 @@ class SyncEngine {
 	long processedCount;
 	// Are we creating a simulated /delta response? This is critically important in terms of how we 'update' the database
 	bool generatedSimulatedDeltaResponse = false;
-	// Native Full Scan True Up presence tracking. The tokenless /delta response is
-	// authoritative for online presence, so keep only the database item IDs that
-	// have not yet been observed. Do not use persistent syncStatus writes for this
-	// native pathway.
-	bool nativeFullScanPresenceTrackingActive = false;
-	bool[string] nativeFullScanPresenceCandidates;
-	string[] nativeFullScanPresenceOrder;
-	// Did the most recent sync use an authoritative cleanup pass?
+	// Native Full Scan True Up (tokenless /delta) and generated /children reconciliation
+	// share a drive-scoped set of historical item IDs not yet retained by the current pass.
+	// Provisional absence is memory-only: do not downgrade database syncStatus before
+	// enumeration. Only a completed pass may authorise absence-based cleanup. Native
+	// true-up queues deletions directly; generated reconciliation persists confirmed D
+	// records for its existing database consistency processing.
+	bool authoritativePresenceTrackingActive = false;
+	bool[string] authoritativePresenceCandidates;
+	string[] authoritativePresenceOrder;
+	string authoritativePresenceDriveId;
+	// Did the most recent sync successfully confirm generated authoritative cleanup?
+	// A requested but incomplete pass must not consume the scheduled cleanup opportunity.
 	bool authoritativeCleanupPassUsedInLastSync = false;
 	// Store the latest DeltaLink
 	string latestDeltaLink;
@@ -1536,8 +1540,8 @@ class SyncEngine {
 		// Query the OneDrive API for the specified path online
 		// In a --single-directory scenario, we need to traverse the entire path that we are wanting to sync
 		// and then check the path element does it exist online, if it does, is it a POSIX match, or if it does not, create the path
-		// Once we have searched online, we have the right drive id and item id so that we can downgrade the sync status, then build up
-		// any object items from that location
+		// Once we have searched online, we have the right drive id and item id to capture
+		// the tracked subtree identities in memory and enumerate objects from that location
 		// This is because, in a --single-directory scenario, any folder in the entire path tree could be a 'case-insensitive match'
 
 		try {
@@ -1641,19 +1645,24 @@ class SyncEngine {
 		// deleted before that baseline may therefore be absent rather than returned as
 		// deleted objects. Track the original database IDs in memory and remove each ID
 		// as it is observed in the authoritative online response.
+		bool generatedEnumerationCompleted = false;
+		ulong generatedDatabaseFailureCount;
 		bool nativeFullScanTrueUp = false;
 		bool nativeFullScanEnumerationCompleted = false;
 		bool nativeFullScanReconciliationCompleted = false;
 		size_t nativeFullScanItemsExpectedToProcess = 0;
 
-		// Native Full Scan True Up keeps its presence state only in memory. If the
-		// authoritative enumeration or local processing does not complete, discard
-		// that state and prevent the candidate replacement deltaLink from being
-		// committed. No database rollback is required because syncStatus is untouched.
+		// Both authoritative pathways keep provisional presence state only in memory.
+		// Discard that state on exit, including when enumeration or processing is interrupted.
+		// No rollback of provisional syncStatus changes is required because none are written.
+		// For incomplete native Full Scan True Up also discard the candidate replacement
+		// deltaLink, leaving the previously persisted checkpoint available for recovery.
+		// This does not roll back valid changes already applied by completed JSON batches.
 		scope(exit) {
-			nativeFullScanPresenceTrackingActive = false;
-			nativeFullScanPresenceCandidates = null;
-			nativeFullScanPresenceOrder = [];
+			authoritativePresenceTrackingActive = false;
+			authoritativePresenceCandidates = null;
+			authoritativePresenceOrder = [];
+			authoritativePresenceDriveId = null;
 			if (nativeFullScanTrueUp && !nativeFullScanReconciliationCompleted) {
 				deltaLinkCache.driveId = null;
 				deltaLinkCache.itemId = null;
@@ -1669,9 +1678,10 @@ class SyncEngine {
 		// Reset response-type flags
 		addLogEntry("Reset generatedSimulatedDeltaResponse as 'false'", ["debug"]);
 		generatedSimulatedDeltaResponse = false;
-		nativeFullScanPresenceTrackingActive = false;
-		nativeFullScanPresenceCandidates = null;
-		nativeFullScanPresenceOrder = [];
+		authoritativePresenceTrackingActive = false;
+		authoritativePresenceCandidates = null;
+		authoritativePresenceOrder = [];
+		authoritativePresenceDriveId = null;
 
 		// Reset Shared Folder Flags for 'sync_list' processing
 		sharedFolderDeltaGeneration = false;
@@ -1704,9 +1714,6 @@ class SyncEngine {
 		// When using --download-only --cleanup-local-files, generated delta is now only required
 		// for authoritative cleanup passes in --monitor mode.
 		bool authoritativeCleanupPassRequired = shouldPerformAuthoritativeCleanupPass();
-		if (authoritativeCleanupPassRequired) {
-			authoritativeCleanupPassUsedInLastSync = true;
-		}
 
 		// What OneDrive API query do we use?
 		// - Are we running against a National Cloud Deployments that does not support /delta ?
@@ -1765,10 +1772,11 @@ class SyncEngine {
 		// enumeration starts. As each online item is observed its ID is removed, so
 		// only genuinely absent historical IDs remain after a complete pass.
 		if (nativeFullScanTrueUp) {
-			addNativeFullScanPresenceCandidates(driveIdToQuery, itemIdToQuery);
-			nativeFullScanPresenceTrackingActive = true;
+			authoritativePresenceDriveId = driveIdToQuery;
+			addAuthoritativePresenceCandidates(driveIdToQuery, itemIdToQuery);
+			authoritativePresenceTrackingActive = true;
 			if (debugLogging) {
-				addLogEntry("Native Full Scan True Up database scope contains " ~ to!string(nativeFullScanPresenceCandidates.length) ~ " descendant item(s)", ["debug"]);
+				addLogEntry("Native Full Scan True Up database scope contains " ~ to!string(authoritativePresenceCandidates.length) ~ " descendant item(s)", ["debug"]);
 			}
 		}
 
@@ -2017,7 +2025,8 @@ class SyncEngine {
 
 			// Do not unset fullScanTrueUpRequired here. A native tokenless /delta
 			// enumeration is not complete from the client's perspective until its
-			// returned current-state inventory has been reconciled against syncStatus.
+			// returned current-state inventory has been reconciled against the in-memory
+			// historical identity set and normal JSON processing has completed.
 
 			// Cleanup deltaChanges as this is no longer needed
 			deltaChanges = null;
@@ -2079,30 +2088,26 @@ class SyncEngine {
 				// At this point we have either calculated the shared folder path, or not and can attempt to generate a /delta response from that path entry online
 			}
 
-			// Generate the simulated /delta view by walking /children, but feed each
-			// accepted item directly into bounded reconciliation rather than retaining
-			// an account-wide synthetic JSON response.
-			//
-			// The generated response contains zero deleted JSON items, so the existing
-			// authoritative syncStatus workflow is preserved: generateDeltaResponse()
-			// first marks the database subtree out-of-sync, observed online items are
-			// restored as they are reconciled, and any remaining items are cleaned up
-			// only after the authoritative traversal has completed.
-			generateDeltaResponse(pathToQuery, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount);
+			// Generate the simulated /delta view by walking /children and submit accepted items
+			// directly to bounded reconciliation instead of retaining an account-wide JSON array.
+			// The generated response contains no deletion tombstones, so the historical subtree
+			// identities are needed to infer absence from the completed applicable inventory.
+			// Reuse native true-up's in-memory tracking, but remove candidates at the generated
+			// applicability boundary (including .nosync protection), not on raw online presence.
+			// Capture the DB failure counter before collecting candidates or processing any JSON.
+			generatedDatabaseFailureCount = itemDB.getDatabaseFailureCount();
+			generatedEnumerationCompleted = generateDeltaResponse(pathToQuery, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount);
 
-			// Drain the final partial generated-response batch only after the complete
-			// authoritative /children traversal has finished.
-			processJSONItemsInBoundedBatches(generatedDeltaBatchesProcessed, true);
+			// Only a complete traversal may drain the final partial batch. A failed
+			// traversal keeps already reconciled batches but discards unprocessed JSON.
+			if (generatedEnumerationCompleted && !exitHandlerTriggered) {
+				processJSONItemsInBoundedBatches(generatedDeltaBatchesProcessed, true);
+			} else {
+				jsonItemsToProcess = [];
+			}
 
 			if (debugLogging) {addLogEntry(debugLogBreakType1, ["debug"]);}
 
-			if (!exitHandlerTriggered && !appConfig.suppressLoggingOutput) {
-				addLogEntry("Finished processing self generated /delta JSON response from the OneDrive API");
-			}
-
-			if (!exitHandlerTriggered && (!appConfig.suppressLoggingOutput) && (generatedDeltaItemsSubmittedForProcessing > 0)) {
-				addLogEntry("Processed " ~ to!string(generatedDeltaItemsSubmittedForProcessing) ~ " applicable JSON items received from Microsoft OneDrive");
-			}
 		}
 
 		if (exitHandlerTriggered && !appConfig.suppressLoggingOutput) {
@@ -2121,7 +2126,7 @@ class SyncEngine {
 			} else {
 				// The enumeration was interrupted or never produced a final checkpoint.
 				// Keep the previous database deltaLink and request another true-up pass.
-				nativeFullScanPresenceTrackingActive = false;
+				authoritativePresenceTrackingActive = false;
 				deltaLinkCache.driveId = null;
 				deltaLinkCache.itemId = null;
 				deltaLinkCache.latestDeltaLink = null;
@@ -2268,8 +2273,40 @@ class SyncEngine {
 			}
 		}
 
-		// The current native response has now finished normal JSON processing.
-		nativeFullScanPresenceTrackingActive = false;
+		// Only now can remaining generated candidates become confirmed absence (D). The root,
+		// all required pages and recursive child queries must have completed, every submitted
+		// JSON item must have been processed, no recorded DB failure may have occurred, and
+		// there must be no exit request. An incomplete inventory must not authorise deletion.
+		// Unlike native true-up, generated reconciliation persists D for the existing
+		// database consistency check, which may run on a later pass in local_first mode.
+		if (generatedSimulatedDeltaResponse) {
+			if (generatedEnumerationCompleted && !exitHandlerTriggered &&
+				(processedCount == generatedDeltaItemsSubmittedForProcessing) &&
+				(itemDB.getDatabaseFailureCount() == generatedDatabaseFailureCount)) {
+				string[] absentItemIds;
+				foreach (itemId; authoritativePresenceOrder) {
+					if ((itemId in authoritativePresenceCandidates) !is null) {
+						absentItemIds ~= itemId;
+					}
+				}
+				if (!exitHandlerTriggered) {
+					itemDB.confirmGeneratedAbsence(authoritativePresenceDriveId, absentItemIds);
+					if (authoritativeCleanupPassRequired) authoritativeCleanupPassUsedInLastSync = true;
+					if (debugLogging) {addLogEntry("Generated reconciliation confirmed " ~ to!string(absentItemIds.length) ~ " absent database item(s)", ["debug"]);}
+					if (!exitHandlerTriggered && !appConfig.suppressLoggingOutput) {
+						addLogEntry("Finished processing self generated /delta JSON response from the OneDrive API");
+						if (generatedDeltaItemsSubmittedForProcessing > 0) {
+							addLogEntry("Processed " ~ to!string(generatedDeltaItemsSubmittedForProcessing) ~ " applicable JSON items received from Microsoft OneDrive");
+						}
+					}
+				}
+			} else if (!exitHandlerTriggered) {
+				addLogEntry("WARNING: Generated reconciliation was incomplete; absence-based local deletion was not authorised for this pass.");
+			}
+		}
+
+		// The current authoritative response has finished normal JSON processing.
+		authoritativePresenceTrackingActive = false;
 
 		// Keep the DriveDetailsCache array with unique entries only
 		DriveDetailsCache cachedOnlineDriveData;
@@ -2279,15 +2316,15 @@ class SyncEngine {
 		}
 
 		// Complete the native Full Scan True Up presence reconciliation. Every ID
-		// still present in nativeFullScanPresenceCandidates belonged to the original
+		// still present in authoritativePresenceCandidates belonged to the original
 		// database scope but was never observed in the completed authoritative online
 		// response. Only these genuinely absent items are materialised as complete
 		// Item records for the existing deletion workflow.
 		if (nativeFullScanTrueUp && nativeFullScanEnumerationCompleted) {
 			if (!exitHandlerTriggered && (processedCount == nativeFullScanItemsExpectedToProcess)) {
 				size_t nativeFullScanAbsentItemCount = 0;
-				foreach (itemId; nativeFullScanPresenceOrder) {
-					if ((itemId in nativeFullScanPresenceCandidates) is null) {
+				foreach (itemId; authoritativePresenceOrder) {
+					if ((itemId in authoritativePresenceCandidates) is null) {
 						continue;
 					}
 
@@ -2468,8 +2505,8 @@ class SyncEngine {
 			// memory. Remove the item from the original database candidate set as soon
 			// as Graph proves that the ID exists online, independently of filtering or
 			// later local change handling.
-			if (nativeFullScanPresenceTrackingActive) {
-				nativeFullScanPresenceCandidates.remove(thisItemId);
+			if (authoritativePresenceTrackingActive && !generatedSimulatedDeltaResponse) {
+				authoritativePresenceCandidates.remove(thisItemId);
 			}
 		}
 
@@ -2835,10 +2872,8 @@ class SyncEngine {
 				}
 				if (protectedByNoSync) {
 					if (verboseLogging) {addLogEntry("Ignoring online deletion for path protected by .nosync: " ~ protectedLocalPath, ["verbose"]);}
-					if (generatedSimulatedDeltaResponse && (existingDatabaseItem.syncStatus != "Y")) {
-						existingDatabaseItem.syncStatus = "Y";
-						// Only the presence flag changes here, so only write the 'syncStatus' column
-						itemDB.upgradeSyncStatusFlag(existingDatabaseItem.driveId, existingDatabaseItem.id);
+					if (generatedSimulatedDeltaResponse) {
+						retainGeneratedPresence(existingDatabaseItem);
 					}
 				// An online deletion in --download-only mode without cleanup must
 				// preserve the local item and its database identity. This guard
@@ -3119,6 +3154,7 @@ class SyncEngine {
 
 						// Add this record to the local database
 						if (debugLogging) {addLogEntry("Update/Insert local database with Personal Shared Item JSON object with remoteItem.parentId as null: " ~ to!string(remoteItem), ["debug"]);}
+						if (generatedSimulatedDeltaResponse && authoritativePresenceTrackingActive) retainGeneratedPresence(remoteItem);
 						itemDB.upsert(remoteItem);
 
 						// Due to OneDrive API inconsistency with Personal Accounts, again with European Data Centres, as we have handled this JSON - flag as unwanted as processing is complete for this JSON item
@@ -3168,6 +3204,7 @@ class SyncEngine {
 
 							// Add this record to the local database
 							if (debugLogging) {addLogEntry("Update/Insert local database with remoteItem details: " ~ to!string(remoteItem), ["debug"]);}
+							if (generatedSimulatedDeltaResponse && authoritativePresenceTrackingActive) retainGeneratedPresence(remoteItem);
 							itemDB.upsert(remoteItem);
 						} else {
 							// Sharepoint account type
@@ -3487,13 +3524,11 @@ class SyncEngine {
 					addLogEntry("Ignoring OneDrive item because the local path is protected by .nosync: " ~ noSyncDisplayPath, ["verbose"]);
 				}
 
-				// Generated current-state reconciliation uses syncStatus as a presence
-				// marker. A tracked object protected by .nosync is intentionally retained,
-				// so do not allow it to remain marked as absent.
-				if (generatedSimulatedDeltaResponse && existingDBEntry && (existingDatabaseItem.syncStatus != "Y")) {
-					existingDatabaseItem.syncStatus = "Y";
-					// Only the presence flag changes here, so only write the 'syncStatus' column
-					itemDB.upgradeSyncStatusFlag(existingDatabaseItem.driveId, existingDatabaseItem.id);
+				// A tracked object protected by .nosync is intentionally retained even though normal
+				// JSON processing is skipped. Remove it from generated absence candidates and clear
+				// any prior confirmed absence; otherwise a protected path could be treated as deleted.
+				if (generatedSimulatedDeltaResponse && existingDBEntry) {
+					retainGeneratedPresence(existingDatabaseItem);
 				}
 
 				// Preserve the boundary across JSON descendants whose newly-seen parent is
@@ -3516,20 +3551,13 @@ class SyncEngine {
 					addLogEntry("Creating newDatabaseItem object using the provided JSON data", ["debug"]);
 				}
 
-				// Generated current-state responses use syncStatus as their existing
-				// mark-and-sweep presence flag. Native Full Scan True Up tracks presence
-				// separately in memory and does not write syncStatus for bookkeeping.
-				//
-				// https://github.com/abraunegg/onedrive/issues/3937
-				// Only the presence flag changes here, so only write the 'syncStatus' column, and only when
-				// it is not already set. Updating the full record would also maintain every secondary index
-				// holding it on every pass, even when nothing has changed online. The full-record write only
-				// ever wrote back the values just read from the database, so no other column is affected.
+				// Generated reconciliation retains tracked items only after applicability checks,
+				// preserving the existing selective-sync behaviour. Native Full Scan True Up records
+				// online presence earlier, independently of client-side filtering. Do not merge
+				// these two retention rules merely because they share an identity collection.
+				// The status-only write optimisation from #3937 is preserved in retainGeneratedPresence().
 				if (generatedSimulatedDeltaResponse && existingDBEntry) {
-					if (existingDatabaseItem.syncStatus != "Y") {
-						itemDB.upgradeSyncStatusFlag(existingDatabaseItem.driveId, existingDatabaseItem.id);
-					}
-					existingDatabaseItem.syncStatus = "Y";
+					retainGeneratedPresence(existingDatabaseItem);
 				}
 
 				// Take the JSON item and create a consumable object for eventual database insertion
@@ -4503,7 +4531,8 @@ class SyncEngine {
 			idsFaked ~= [sharedFolderDatabaseTie.driveId, sharedFolderDatabaseTie.id];
 		}
 
-		// Save item
+		// Save item. This owner-side identity was also positively observed online.
+		if (generatedSimulatedDeltaResponse && authoritativePresenceTrackingActive) retainGeneratedPresence(sharedFolderDatabaseTie);
 		itemDB.upsert(sharedFolderDatabaseTie);
 
 		// The database item now owns the required scalar/string state.
@@ -6636,9 +6665,11 @@ class SyncEngine {
 			// - Are we performing a --download-only --cleanup-local-files action?
 			// - Are we scanning a Shared Folder
 			//
-			// If we did, we self generated a /delta response, thus need to now process elements that are still flagged as out-of-sync
+			// For these generated /delta modes, consume only persisted confirmed-absence (D)
+			// records from completed reconciliation. Never infer deletion from legacy N records.
 			if ((singleDirectoryScope) || (nationalCloudDeployment) || (authoritativeCleanupPassRequired) || sharedFolderDeltaGeneration) {
-				// Any entry in the DB than is flagged as out-of-sync needs to be cleaned up locally first before we scan the entire DB
+				// Process confirmed-absence records before the normal local database scan, subject to deletion safeguards.
+				// With local_first this can consume a completed inventory from a previous sync pass.
 				// Normally, this is done at the end of processing all /delta queries, however when using --single-directory or a National Cloud Deployments is configured
 				// We cant use /delta to query the OneDrive API as National Cloud Deployments dont support /delta
 				// https://docs.microsoft.com/en-us/graph/deployments#supported-features
@@ -6817,9 +6848,11 @@ class SyncEngine {
 			}
 		}
 
-		// The generated-delta authoritative cleanup has completed; avoid treating later
-		// API-signal fast passes as authoritative before the next monitor interval.
-		if (!exitHandlerTriggered && isMonitorDownloadOnlyCleanupLocalFilesMode() && authoritativeCleanupPassRequired && appConfig.fullScanTrueUpRequired) {
+		// Only clear the scheduled Full Scan True Up request after successful generated
+		// absence confirmation and consistency processing; an incomplete enumeration must
+		// not consume the authoritative cleanup opportunity. Later API-signal fast passes
+		// remain non-authoritative until the next scheduled cleanup.
+		if (!exitHandlerTriggered && isMonitorDownloadOnlyCleanupLocalFilesMode() && authoritativeCleanupPassRequired && authoritativeCleanupPassUsedInLastSync && appConfig.fullScanTrueUpRequired) {
 			if (debugLogging) {addLogEntry("Unsetting fullScanTrueUpRequired after authoritative cleanup pass", ["debug"]);}
 			appConfig.fullScanTrueUpRequired = false;
 		}
@@ -13260,65 +13293,45 @@ class SyncEngine {
 		}
 	}
 
-	// Mark the existing generated-response database subtree out-of-sync without
-	// retaining an account-wide Item[] snapshot. This preserves the traversal order
-	// used by getChildren(), but only materialises direct-child id/type projections
-	// for the directory currently being visited.
-	void downgradeGeneratedDeltaDatabaseSubtree(string driveId, string id) {
-		struct PendingDirectory {
-			string driveId;
-			string id;
-		}
-
-		PendingDirectory[] pendingDirectories = [PendingDirectory(driveId, id)];
-
-		while (pendingDirectories.length > 0) {
-			auto directory = pendingDirectories[$ - 1];
+	// Retain only the identities of historical descendants in this drive (not the scope
+	// root itself). The DB query projects id and type; type is consumed only to determine
+	// recursion. Avoid materialising a complete subtree of Item records or writing any
+	// provisional status to SQLite.
+	// Preserve getChildren() ordering: append all direct siblings first, then descend
+	// into their child directories. The native deletion workflow relies on parent-before-
+	// child ordering when deleting or moving directory trees.
+	void addAuthoritativePresenceCandidates(string driveId, string id) {
+		string[] pendingDirectories = [id];
+		while (!pendingDirectories.empty && !exitHandlerTriggered) {
+			string directoryId = pendingDirectories[$ - 1];
 			pendingDirectories.length--;
-
-			auto directChildren = itemDB.selectChildItemIdentities(directory.driveId, directory.id);
-
-			// Match getChildren() ordering: process all direct siblings before descending
-			// into their child directories.
-			foreach (child; directChildren) {
-				if (debugLogging) {addLogEntry("Downgrading item as out-of-sync: " ~ child.id, ["debug"]);}
-				itemDB.downgradeSyncStatusFlag(directory.driveId, child.id);
+			auto children = itemDB.selectChildItemIdentities(driveId, directoryId);
+			foreach (child; children) {
+				authoritativePresenceCandidates[child.id] = true;
+				authoritativePresenceOrder ~= child.id;
 			}
-
-			// Reverse-push directories so the subsequent depth-first walk retains the
-			// same left-to-right ordering as getChildren().
-			foreach_reverse (child; directChildren) {
+			// Reverse-push directories so the stack retains left-to-right traversal order.
+			foreach_reverse (child; children) {
 				if (child.type != ItemType.file) {
-					pendingDirectories ~= PendingDirectory(directory.driveId, child.id);
+					pendingDirectories ~= child.id;
 				}
 			}
-
-			// The direct-child projection is no longer required once its IDs have been
-			// downgraded and any child directories have been queued.
-			directChildren = [];
 		}
-
-		pendingDirectories = [];
 	}
 
-	// Build the minimal database identity set required by native Full Scan True Up.
-	// The database query returns only id and type. Type is used only to recurse; the
-	// retained presence state contains item IDs and no other database metadata. The
-	// ordered ID list preserves the existing parent-before-child deletion ordering.
-	void addNativeFullScanPresenceCandidates(string driveId, string id) {
-		auto children = itemDB.selectChildItemIdentities(driveId, id);
-
-		// Preserve the same traversal order as getChildren(): append all direct
-		// children first, then append each child's descendants. processDeleteItems()
-		// relies on the resulting order when deleting or moving directory trees.
-		foreach (child; children) {
-			nativeFullScanPresenceCandidates[child.id] = true;
-			nativeFullScanPresenceOrder ~= child.id;
+	// Generated reconciliation retains wanted and .nosync-protected items at the
+	// existing applicability boundary. Do not match an ID from another drive.
+	void retainGeneratedPresence(ref Item item) {
+		if (authoritativePresenceTrackingActive && (item.driveId == authoritativePresenceDriveId)) {
+			authoritativePresenceCandidates.remove(item.id);
 		}
-		foreach (child; children) {
-			if (child.type != ItemType.file) {
-				addNativeFullScanPresenceCandidates(driveId, child.id);
-			}
+		// A previously confirmed absent item may have reappeared or become protected.
+		// Preserve the status-only write optimisation from issue #3937: only update the
+		// syncStatus column if it differs from Y. Rewriting a full unchanged record would
+		// also maintain all its secondary indexes on each generated reconciliation pass.
+		if (item.syncStatus != "Y") {
+			itemDB.upgradeSyncStatusFlag(item.driveId, item.id);
+			item.syncStatus = "Y";
 		}
 	}
 
@@ -14015,12 +14028,46 @@ class SyncEngine {
 		}
 	}
 
-	// Generate a /delta compatible response - for use when we cant actually use /delta
-	// This is required when the application is configured to use National Azure AD deployments as these do not support /delta queries
-	// The same technique can also be used when we are using --single-directory. The parent objects up to the single directory target can be added,
-	// then once the target of the --single-directory request is hit, all of the children of that path can be queried, giving a much more focused
-	// JSON response which can then be processed, negating the need to continuously traverse the tree and 'exclude' items
-	void generateDeltaResponse(string pathToQuery, ref long jsonItemsReceived, ref long generatedDeltaItemsSubmittedForProcessing, ref long generatedDeltaBatchesProcessed, long responseBundleCount) {
+	// Compare an online drive identity to the already validated reconciliation
+	// drive. Personal responses can omit a leading zero or change case.
+	bool generatedDriveMatches(string onlineDriveId, string expectedDriveId) {
+		if (onlineDriveId.empty || expectedDriveId.empty) return false;
+		if (appConfig.accountType == "personal") {
+			onlineDriveId = transformToLowerCase(onlineDriveId);
+			if (onlineDriveId.length < 16) onlineDriveId = to!string(onlineDriveId.padLeft('0', 16));
+		}
+		return onlineDriveId == expectedDriveId;
+	}
+
+	// A malformed child or a child from another collection cannot establish absence.
+	bool isValidGeneratedChild(JSONValue child, string driveId, string parentId) {
+		if (!hasId(child) || child["id"].str.empty || !hasName(child) || child["name"].str.empty ||
+			!hasParentReferenceDriveId(child) || !hasParentReferenceId(child) ||
+			(child["parentReference"]["id"].str != parentId) || isItemDeleted(child)) return false;
+		if (!generatedDriveMatches(child["parentReference"]["driveId"].str, driveId)) return false;
+		// Keep supported package and remote-item handling, but do not treat an
+		// object with no usable type facet as proof of an authoritative inventory.
+		if (!isItemFile(child) && !isItemFolder(child) && !isItemRemote(child) && !isOneNotePackageFolder(child)) return false;
+		if (isItemFolder(child)) {
+			if (("childCount" in child["folder"]) is null || child["folder"]["childCount"].type != JSONType.integer ||
+				child["folder"]["childCount"].integer < 0) return false;
+		}
+		return true;
+	}
+
+	// Generate a /delta compatible current-state response for cases where native /delta
+	// is unavailable or unsuitable:
+	// - National Cloud Deployments do not support /delta queries.
+	// - --single-directory needs only the selected subtree and its applicable parent
+	//   objects, rather than querying an entire drive and excluding unrelated items.
+	// - --download-only --cleanup-local-files needs an authoritative current inventory
+	//   rather than replaying delete-and-replace history during the cleanup pass.
+	// - Shared Folder scans must focus on the shared subtree, not the owner's entire drive.
+	//
+	// Enumerate /children in bounded batches. Return true only after the complete required
+	// recursive traversal succeeds; the caller separately validates JSON processing and
+	// DB operations before confirming absence. A partial response is not an empty inventory.
+	bool generateDeltaResponse(string pathToQuery, ref long jsonItemsReceived, ref long generatedDeltaItemsSubmittedForProcessing, ref long generatedDeltaBatchesProcessed, long responseBundleCount) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -14039,13 +14086,14 @@ class SyncEngine {
 		JSONValue driveData;
 		JSONValue pathData;
 		JSONValue topLevelChildren;
+		bool enumerationCompleted = false;
 		string nextLink;
 		OneDriveApi generateDeltaResponseOneDriveApiInstance;
 
 		// Check if exitHandlerTriggered is true
 		if (exitHandlerTriggered) {
 			// exitHandlerTriggered triggered
-			return;
+			return false;
 		}
 
 		// Was a path to query passed in?
@@ -14057,6 +14105,8 @@ class SyncEngine {
 		// Create new OneDrive API Instance
 		generateDeltaResponseOneDriveApiInstance = new OneDriveApi(appConfig);
 		generateDeltaResponseOneDriveApiInstance.initialise();
+		// Release the API curl engine on normal return and on early enumeration failure.
+		scope(exit) generateDeltaResponseOneDriveApiInstance.releaseCurlEngine();
 
 		// Is this a --single-directory invocation?
 		if (!singleDirectoryScope) {
@@ -14064,14 +14114,17 @@ class SyncEngine {
 			try {
 				// Query the OneDrive API, using the path, which will query 'our' OneDrive Account
 				pathData = generateDeltaResponseOneDriveApiInstance.getPathDetails(pathToQuery);
+				if (!hasId(pathData) || isItemDeleted(pathData)) return false;
 
 				// Is the path on OneDrive local or remote to our account drive id?
 				if (!isItemRemote(pathData)) {
 					// The path we are seeking is local to our account drive id
+					if (!hasParentReferenceDriveId(pathData)) return false;
 					searchItem.driveId = pathData["parentReference"]["driveId"].str;
 					searchItem.id = pathData["id"].str;
 				} else {
 					// The path we are seeking is remote to our account drive id
+					if (!hasRemoteParentDriveId(pathData) || !hasRemoteItemId(pathData)) return false;
 					searchItem.driveId = pathData["remoteItem"]["parentReference"]["driveId"].str;
 					searchItem.id = pathData["remoteItem"]["id"].str;
 					remotePathObject = true;
@@ -14090,11 +14143,8 @@ class SyncEngine {
 				// Display error message
 				displayOneDriveErrorMessage(exception.msg, thisFunctionName);
 
-				// OneDrive API Instance Cleanup - Shutdown API, free curl object and memory
-				generateDeltaResponseOneDriveApiInstance.releaseCurlEngine();
-				generateDeltaResponseOneDriveApiInstance = null;
-
 				// Must force exit here, allow logging to be done
+				generateDeltaResponseOneDriveApiInstance.releaseCurlEngine();
 				forceExit();
 			}
 			// pathData is no longer required once the search item identifiers have been extracted.
@@ -14120,30 +14170,18 @@ class SyncEngine {
 			}
 		}
 
-		// Before we get any data from the OneDrive API, flag any child object in the database as out-of-sync for this driveId & and object id
-		// Downgrade ONLY files associated with this driveId and idToQuery
-		if (debugLogging) {addLogEntry("Downgrading all children for this searchItem.driveId (" ~ searchItem.driveId ~ ") and searchItem.id (" ~ searchItem.id ~ ") to an out-of-sync state", ["debug"]);}
-
-		// Preserve the existing generated-response mark-and-sweep semantics, but do not
-		// materialise the complete database subtree as full Item records. Walk the same
-		// subtree using the minimal id/type projection already used by native Full Scan
-		// True Up and downgrade each row as it is encountered.
-		//
-		// All rows are still marked out-of-sync before any online /children enumeration
-		// begins. Keep the downgrade writes in one transaction for the same reason as
-		// before: synchronous=FULL must not flush one transaction per item (#3788).
-		{
-			itemDB.beginTransaction();
-
-			// If flagging these items throws, discard the partial set rather than leaving the
-			// transaction open. Keep this failure guard scoped to this transaction only.
-			scope(failure) itemDB.rollbackTransaction();
-
-			downgradeGeneratedDeltaDatabaseSubtree(searchItem.driveId, searchItem.id);
-
-			// Commit the flagged items to the database.
-			itemDB.commitTransaction();
-		}
+		// Capture the existing subtree before online enumeration, using the verified drive
+		// and item IDs. Only descendants of this scope in this drive are candidates.
+		// Issue #4001: do not mark those records N or otherwise persist provisional absence.
+		// An interruption before the first /children request previously left the whole
+		// subtree deletion-eligible on restart. Keep candidates in memory until the caller
+		// can prove the generated reconciliation completed.
+		if (searchItem.driveId.empty || searchItem.id.empty || exitHandlerTriggered) return false;
+		authoritativePresenceDriveId = searchItem.driveId;
+		addAuthoritativePresenceCandidates(searchItem.driveId, searchItem.id);
+		authoritativePresenceTrackingActive = true;
+		if (debugLogging) {addLogEntry("Generated reconciliation captured " ~ to!string(authoritativePresenceCandidates.length) ~ " database candidate(s)", ["debug"]);}
+		if (exitHandlerTriggered) return false;
 
 		// Get drive details for the provided driveId
 		try {
@@ -14163,23 +14201,21 @@ class SyncEngine {
 				addLogEntry("WARNING: This is potentially a broken online OneDrive Shared Folder link or you no longer have access to it. Please correct this error online.");
 				addLogEntry();
 
-				// Release curl engine
-				generateDeltaResponseOneDriveApiInstance.releaseCurlEngine();
-				// Free object and memory
-				generateDeltaResponseOneDriveApiInstance = null;
-
-				// Return the generated JSON response
-				return;
+				// The requested scope was not enumerated.
+				return false;
 			} else {
 				// Default operation if not 408,429,503,504 errors
 				// - 408,429,503,504 errors are handled as a retry within oneDriveApiInstance
 				// Display what the error is
 				displayOneDriveErrorMessage(exception.msg, thisFunctionName);
+				return false;
 			}
 		}
 
 		// Was a valid JSON response for 'driveData' provided?
-		if (driveData.type() == JSONType.object) {
+		if (hasId(driveData) && (driveData["id"].str == searchItem.id) && hasName(driveData) && !driveData["name"].str.empty &&
+			hasParentReferenceDriveId(driveData) && generatedDriveMatches(driveData["parentReference"]["driveId"].str, searchItem.driveId) &&
+			!isItemDeleted(driveData) && (isItemFolder(driveData) || isItemRoot(driveData))) {
 			// The owner-side root ID is authoritative. Its parentReference.path is not
 			// always supplied by Graph (notably for SharePoint-backed Business roots).
 			// Where absent, the first verified direct child establishes the root path.
@@ -14226,6 +14262,8 @@ class SyncEngine {
 						// Display what the error is
 						displayOneDriveErrorMessage(exception.msg, thisFunctionName);
 					}
+					if (!hasId(rootData) || rootData["id"].str.empty || !hasName(rootData) || !hasParentReferenceDriveId(rootData) ||
+						!generatedDriveMatches(rootData["parentReference"]["driveId"].str, searchItem.driveId) || !isItemRoot(rootData) || isItemDeleted(rootData)) return false;
 					// Submit the drive root directly into bounded generated-response processing.
 					if (verboseLogging) {addLogEntry("Adding OneDrive root details for processing", ["verbose"]);}
 					processGeneratedDeltaJSONItemBounded(rootData, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount);
@@ -14244,13 +14282,10 @@ class SyncEngine {
 			driveData = null;
 		} else {
 			// driveData is an invalid JSON object
-			addLogEntry("CODING TO DO: The query of OneDrive API to getPathDetailsById generated an invalid JSON response - thus we cant build our own /delta simulated response ... how to handle?");
-			// Release curl engine
-			generateDeltaResponseOneDriveApiInstance.releaseCurlEngine();
-			// Free object and memory
-			generateDeltaResponseOneDriveApiInstance = null;
+			addLogEntry("ERROR: The generated reconciliation root response is invalid or does not match the requested scope.");
 
 			// Must force exit here, allow logging to be done
+			generateDeltaResponseOneDriveApiInstance.releaseCurlEngine();
 			forceExit();
 		}
 
@@ -14278,6 +14313,7 @@ class SyncEngine {
 				// - 408,429,503,504 errors are handled as a retry within oneDriveApiInstance
 				// Display what the error is
 				displayOneDriveErrorMessage(exception.msg, thisFunctionName);
+				return false;
 			}
 
 			// The child listing must contain the expected collection array.
@@ -14301,6 +14337,8 @@ class SyncEngine {
 				if (exitHandlerTriggered) {
 					break;
 				}
+
+				if (!isValidGeneratedChild(child, searchItem.driveId, searchItem.id)) return false;
 
 				if (sharedFolderDeltaGeneration) {
 					// /children was queried for the verified owner root ID: its immediate
@@ -14360,7 +14398,9 @@ class SyncEngine {
 					if (isItemFolder(child) && (child["folder"]["childCount"].integer > 0)) {
 						string childIdToQuery = child["id"].str;
 						string childDriveToQuery = child["parentReference"]["driveId"].str;
+						if (!hasParentReferencePath(child)) return false;
 						auto childParentPath = child["parentReference"]["path"].str.split(":");
+						if (childParentPath.length < 2) return false;
 						string folderPathToScan = childParentPath[1] ~ "/" ~ child["name"].str;
 
 						string pathForLogging;
@@ -14370,14 +14410,16 @@ class SyncEngine {
 							pathForLogging = child["name"].str;
 						}
 
-						queryForChildren(childDriveToQuery, childIdToQuery, folderPathToScan, pathForLogging, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount);
+						if (!queryForChildren(childDriveToQuery, childIdToQuery, folderPathToScan, pathForLogging, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount)) return false;
 					}
 				}
 			}
 
 			// If a collection exceeds the default page size (200 items), the @odata.nextLink property is returned in the response
 			// to indicate more items are available and provide the request URL for the next page of items.
+			if (exitHandlerTriggered) break;
 			if ("@odata.nextLink" in topLevelChildren) {
+				if ((topLevelChildren["@odata.nextLink"].type != JSONType.string) || topLevelChildren["@odata.nextLink"].str.empty) return false;
 				// Update nextLink to next changeSet bundle
 				if (debugLogging) {addLogEntry("Setting nextLink to (@odata.nextLink): " ~ nextLink, ["debug"]);}
 				nextLink = topLevelChildren["@odata.nextLink"].str;
@@ -14386,6 +14428,7 @@ class SyncEngine {
 			} else {
 				// The final page has also been submitted.
 				topLevelChildren = null;
+				enumerationCompleted = true;
 				break;
 			}
 
@@ -14401,24 +14444,23 @@ class SyncEngine {
 			}
 		}
 
-		// OneDrive API Instance Cleanup - Shutdown API, free curl object and memory
-		generateDeltaResponseOneDriveApiInstance.releaseCurlEngine();
-		generateDeltaResponseOneDriveApiInstance = null;
-
 		// Display function processing time if configured to do so
 		if (appConfig.getValueBool("display_processing_time") && debugLogging) {
 			// Combine module name & running Function
 			displayFunctionProcessingTime(thisFunctionName, functionStartTime, Clock.currTime(), logKey);
 		}
 
-		return;
+		return enumerationCompleted && !exitHandlerTriggered;
 	}
 
-	// Query the OneDrive API for the specified child id for any children objects
-	void queryForChildren(string driveId, string idToQuery, string childParentPath, string pathForLogging, ref long jsonItemsReceived, ref long generatedDeltaItemsSubmittedForProcessing, ref long generatedDeltaBatchesProcessed, long responseBundleCount) {
+	// Query the OneDrive API for the specified child id for any children objects.
+	// Return success only after all required pages and nested child queries complete.
+	// Propagate a failed recursive query to the top-level generator: a missing branch
+	// of the inventory must never be interpreted as deletion of that branch's contents.
+	bool queryForChildren(string driveId, string idToQuery, string childParentPath, string pathForLogging, ref long jsonItemsReceived, ref long generatedDeltaItemsSubmittedForProcessing, ref long generatedDeltaBatchesProcessed, long responseBundleCount) {
 		// Check if exitHandlerTriggered is true
 		if (exitHandlerTriggered) {
-			return;
+			return false;
 		}
 
 		// Function Start Time
@@ -14434,12 +14476,15 @@ class SyncEngine {
 
 		// function variables
 		JSONValue thisLevelChildren;
+		bool enumerationCompleted = false;
 		string nextLink;
 
 		// Create new OneDrive API Instance
 		OneDriveApi queryChildrenOneDriveApiInstance;
 		queryChildrenOneDriveApiInstance = new OneDriveApi(appConfig);
 		queryChildrenOneDriveApiInstance.initialise();
+		// Release this recursive query's curl engine even when a child or page fails.
+		scope(exit) queryChildrenOneDriveApiInstance.releaseCurlEngine();
 
 		// Issue #3115 - Validate driveId length
 		// What account type is this?
@@ -14465,8 +14510,9 @@ class SyncEngine {
 			try {
 				thisLevelChildren = queryThisLevelChildren(driveId, idToQuery, nextLink, queryChildrenOneDriveApiInstance);
 			} catch (OneDriveException exception) {
-				// MAY NEED FUTURE WORK HERE .. YET TO TRIGGER THIS
-				addLogEntry("CODING TO DO: EXCEPTION HANDLING NEEDED: thisLevelChildren = queryThisLevelChildren(driveId, idToQuery, nextLink, queryChildrenOneDriveApiInstance)");
+				// A failed child request cannot complete this enumeration.
+				displayOneDriveErrorMessage(exception.msg, thisFunctionName);
+				return false;
 			}
 
 			if (appConfig.verbosityCount == 0) {
@@ -14476,12 +14522,12 @@ class SyncEngine {
 				}
 			}
 
-			// Was a paging token error detected?
+			// An invalid paging token (including a token that cannot be parsed) invalidates
+			// this authoritative pass. Do not clear nextLink and retry only this branch: that
+			// would mix pages from different inventories in the same absence calculation.
+			// A fresh enumeration on the next eligible scan can establish a new inventory.
 			if ((thisLevelChildren.type() == JSONType.string) && (thisLevelChildren.str == "INVALID_PAGING_TOKEN")) {
-				// Invalid paging token: failed to parse integer value from token
-				if (debugLogging) addLogEntry("Upstream detected invalid paging token – clearing nextLink and retrying", ["debug"]);
-				nextLink = null;
-				thisLevelChildren = queryThisLevelChildren(driveId, idToQuery, nextLink, queryChildrenOneDriveApiInstance);
+				return false;
 			}
 
 			// Was a valid JSON collection response for 'thisLevelChildren' provided?
@@ -14501,6 +14547,8 @@ class SyncEngine {
 						break;
 					}
 
+					if (!isValidGeneratedChild(child, driveId, idToQuery)) return false;
+
 					// Check for any Client Side Filtering here ... we should skip querying the OneDrive API for 'folders' that we are going to just process and skip anyway.
 					// This avoids needless calls to the OneDrive API, and potentially speeds up this process.
 					if (!checkJSONAgainstClientSideFiltering(child)) {
@@ -14511,17 +14559,21 @@ class SyncEngine {
 						if (isItemFolder(child) && (child["folder"]["childCount"].integer > 0)) {
 							string childIdToQuery = child["id"].str;
 							string childDriveToQuery = child["parentReference"]["driveId"].str;
+							if (!hasParentReferencePath(child)) return false;
 							auto grandchildParentPath = child["parentReference"]["path"].str.split(":");
+							if (grandchildParentPath.length < 2) return false;
 							string folderPathToScan = grandchildParentPath[1] ~ "/" ~ child["name"].str;
 							string newLoggingPath = pathForLogging ~ "/" ~ child["name"].str;
-							queryForChildren(childDriveToQuery, childIdToQuery, folderPathToScan, newLoggingPath, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount);
+							if (!queryForChildren(childDriveToQuery, childIdToQuery, folderPathToScan, newLoggingPath, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount)) return false;
 						}
 					}
 				}
 
 				// If a collection exceeds the default page size (200 items), the @odata.nextLink property is returned in the response
 				// to indicate more items are available and provide the request URL for the next page of items.
+				if (exitHandlerTriggered) break;
 				if ("@odata.nextLink" in thisLevelChildren) {
+					if ((thisLevelChildren["@odata.nextLink"].type != JSONType.string) || thisLevelChildren["@odata.nextLink"].str.empty) return false;
 					// Update nextLink to next changeSet bundle
 					nextLink = thisLevelChildren["@odata.nextLink"].str;
 					if (debugLogging) {addLogEntry("Setting nextLink to (@odata.nextLink): " ~ nextLink, ["debug"]);}
@@ -14530,27 +14582,18 @@ class SyncEngine {
 				} else {
 					// The final page has also been submitted.
 					thisLevelChildren = null;
+					enumerationCompleted = true;
 					break;
 				}
 
 			} else {
-				// Invalid JSON response when querying this level children
-				if (debugLogging) {addLogEntry("INVALID JSON response when attempting a retry of parent function - queryForChildren(driveId, idToQuery, childParentPath, pathForLogging)", ["debug"]);}
-
-				// retry thisLevelChildren = queryThisLevelChildren
-				if (debugLogging) {addLogEntry("Thread sleeping for an additional 30 seconds", ["debug"]);}
-				Thread.sleep(dur!"seconds"(30));
-				if (debugLogging) {addLogEntry("Retry this call thisLevelChildren = queryThisLevelChildren(driveId, idToQuery, nextLink, queryChildrenOneDriveApiInstance)", ["debug"]);}
-				thisLevelChildren = queryThisLevelChildren(driveId, idToQuery, nextLink, queryChildrenOneDriveApiInstance);
+				// A failed or malformed collection is not an authoritative empty page.
+				return false;
 			}
 
 			// Sleep for a while to avoid busy-waiting
 			Thread.sleep(dur!"msecs"(100)); // Adjust the sleep duration as needed
 		}
-
-		// OneDrive API Instance Cleanup - Shutdown API, free curl object and memory
-		queryChildrenOneDriveApiInstance.releaseCurlEngine();
-		queryChildrenOneDriveApiInstance = null;
 
 		// Display function processing time if configured to do so
 		if (appConfig.getValueBool("display_processing_time") && debugLogging) {
@@ -14561,7 +14604,7 @@ class SyncEngine {
 		// Release any remaining page response before returning the aggregate result.
 		thisLevelChildren = null;
 
-		return;
+		return enumerationCompleted && !exitHandlerTriggered;
 	}
 
 	// Query the OneDrive API for the child objects for this element
