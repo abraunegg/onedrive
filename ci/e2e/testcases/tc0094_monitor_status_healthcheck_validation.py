@@ -149,8 +149,7 @@ class TestCase0094MonitorStatusHealthcheckValidation(MonitorModeTestCaseBase):
 
         write_text_file(sync_root / root_name / "baseline.txt", "baseline\n")
 
-        context.bootstrap_config_dir(confdir)
-        write_text_file(confdir / "config", self._build_config_text(sync_root, app_log_dir))
+        context.prepare_minimal_config_dir(confdir, self._build_config_text(sync_root, app_log_dir))
 
         first_stdout = case_log_dir / "monitor_first_stdout.log"
         first_stderr = case_log_dir / "monitor_first_stderr.log"
