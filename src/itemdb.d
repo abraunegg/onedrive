@@ -1381,6 +1381,19 @@ final class ItemDatabase {
 	void recoverLegacyReconciliationState() {
 		synchronized(databaseLock) {
 			try {
+				// Avoid acquiring a write transaction on every startup when no legacy N rows exist.
+				// EXISTS always returns one row: an empty result (including SQLITE_BUSY in
+				// Statement.Result.step()) is a failed check, not proof that recovery is unnecessary.
+				{
+					auto stmt = db.prepare("SELECT EXISTS(SELECT 1 FROM item WHERE syncStatus = 'N')");
+					scope(exit) stmt.finalise();
+					auto result = stmt.exec();
+					if (result.empty || result.front.length != 1 || (result.front[0] != "0" && result.front[0] != "1")) {
+						throw new SqliteException(-1, "Unable to determine whether legacy reconciliation state requires recovery");
+					}
+					if (result.front[0] == "0") return;
+				}
+				// The read statement has been finalised before attempting the recovery write.
 				db.exec("UPDATE item SET syncStatus = 'Y' WHERE syncStatus = 'N'");
 			} catch (SqliteException exception) {
 				addLogEntry("ERROR: Unable to recover legacy reconciliation state: " ~ exception.msg, ["error", "notify"]);
