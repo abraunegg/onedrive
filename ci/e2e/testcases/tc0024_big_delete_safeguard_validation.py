@@ -16,6 +16,7 @@ class TestCase0024BigDeleteSafeguardValidation(E2ETestCase):
     case_id = "0024"
     name = "big delete safeguard validation"
     description = "Validate classify_as_big_delete protection and forced acknowledgement via --force"
+    EXIT_BIG_DELETE_DETECTED = 77
 
     def _write_config(
         self,
@@ -454,6 +455,16 @@ class TestCase0024BigDeleteSafeguardValidation(E2ETestCase):
                     artifacts,
                     details,
                 )
+
+        if blocked_result.returncode != self.EXIT_BIG_DELETE_DETECTED:
+            return self.fail_result(
+                self.case_id,
+                self.name,
+                f"Blocked sync did not exit with EXIT_BIG_DELETE_DETECTED: "
+                f"expected {self.EXIT_BIG_DELETE_DETECTED}, got {blocked_result.returncode}",
+                artifacts,
+                details,
+            )
 
         safeguard_markers = [
             "ERROR: An attempt to remove a large volume of data from OneDrive has been detected",
