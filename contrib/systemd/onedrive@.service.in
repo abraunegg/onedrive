@@ -36,8 +36,10 @@ User=%i
 Group=users
 Restart=on-failure
 RestartSec=3
-# Do not restart the service if a --resync is required; the client exits with EX_CONFIG (78)
-RestartPreventExitStatus=78
+# Do not restart the service when user intervention is required:
+# EX_NOPERM (77) - Large-delete protection activated
+# EX_CONFIG (78) - Mandatory --resync required
+RestartPreventExitStatus=77 78
 # Time to wait for the service to stop gracefully before forcefully terminating it
 TimeoutStopSec=90
 
