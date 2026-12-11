@@ -6794,6 +6794,39 @@ class SyncEngine {
 			if (databaseItemsToDeleteOnline.length > 0) {
 				// There are items to delete online
 				addLogEntry("Deleted local items to delete on Microsoft OneDrive: " ~ to!string(databaseItemsToDeleteOnline.length));
+				// Evaluate the aggregate reconciliation batch before issuing any of its remote deletes.
+				// Direct monitor-driven deletes retain their existing per-operation safeguard.
+				if (!noRemoteDelete && !appConfig.getValueBool("force") && databaseItemsToDeleteOnline.length > 1) {
+					struct DeletionIdentity {
+						string driveId;
+						string id;
+					}
+					bool[DeletionIdentity] affectedItems;
+					foreach (candidate; databaseItemsToDeleteOnline) {
+						if (exitHandlerTriggered) break;
+						if (pathIsProtectedByNoSync(candidate.localFilePath)) continue;
+
+						auto itemToDelete = candidate.dbItem;
+						auto identity = DeletionIdentity(itemToDelete.driveId, itemToDelete.id);
+						// A parent candidate may already have accounted for this item.
+						if (identity in affectedItems) continue;
+						affectedItems[identity] = true;
+						if (itemToDelete.type == ItemType.dir) {
+							foreach (child; getChildren(itemToDelete.driveId, itemToDelete.id)) {
+								affectedItems[DeletionIdentity(child.driveId, child.id)] = true;
+							}
+						}
+					}
+
+					long itemsToDelete = cast(long) affectedItems.length;
+					if (!exitHandlerTriggered && itemsToDelete > 0 && itemsToDelete >= appConfig.getValueLong("classify_as_big_delete")) {
+						addLogEntry("ERROR: An attempt to remove a large volume of data from OneDrive has been detected. Exiting client to preserve your data on Microsoft OneDrive", ["info", "notify"]);
+						addLogEntry("ERROR: The total number of items being deleted is: " ~ to!string(itemsToDelete));
+						addLogEntry("ERROR: To delete a large volume of data use --force or increase the config value 'classify_as_big_delete' to a larger value");
+						forceExit(EXIT_BIG_DELETE_DETECTED);
+					}
+				}
+
 				foreach(localItemToDeleteOnline; databaseItemsToDeleteOnline) {
 					// Check if exitHandlerTriggered is true
 					if (exitHandlerTriggered) {
