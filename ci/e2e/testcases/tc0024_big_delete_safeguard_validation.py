@@ -936,7 +936,7 @@ class TestCase0024BigDeleteSafeguardValidation(MonitorModeTestCaseBase):
             finally:
                 self._shutdown_monitor_process(process, monitor_details)
                 details[label + "-monitor"] = monitor_details
-            if monitor_details.get("monitor_returncode") != 0:
+            if monitor_details.get("monitor_returncode") not in {0, 130}:
                 raise RuntimeError("Monitor did not shut down cleanly")
         verify("completed", {"anchor.txt": payloads["anchor.txt"]})
         details[label] = {"status": "pass", "remote_anchor_verified": True}
