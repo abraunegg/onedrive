@@ -389,7 +389,7 @@ class TestCase0083DeltaChildrenReconciliationParity(MonitorModeTestCaseBase):
             if records:
                 missing_records = [path for path in (*stable_files, mutable_survivor, changed_file, destination_relative) if path not in records]
                 # An archived local item must keep its database identity. In a generated
-                # /children sweep, missing online items can legitimately remain at N;
+                # /children sweep, confirmed absent online items must remain at D;
                 # only records still present online must be Y.
                 untracked_retained = [path for path in deleted_paths if path not in records]
                 active_out_of_sync = sorted(
@@ -398,7 +398,7 @@ class TestCase0083DeltaChildrenReconciliationParity(MonitorModeTestCaseBase):
                 )
                 archived_wrong_status = sorted(
                     path for path in deleted_paths if path in records
-                    and records[path]["syncStatus"] != ("N" if force_children else "Y")
+                    and records[path]["syncStatus"] != ("D" if force_children else "Y")
                 )
                 if missing_records:
                     scenario_details["database_missing_records"] = missing_records

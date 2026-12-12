@@ -5,6 +5,7 @@ import re
 import sqlite3
 import shutil
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -2795,7 +2796,8 @@ class TestCase0065SyncListRemoteDirectoryMoveReconciliation(MonitorModeTestCaseB
             failures.append("excluded destination incorrectly remains tracked")
         db_path = conf_observer / "items.sqlite3"
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
+            # Release the SQLite reader before the observer is started again.
+            with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
                 stale_ids = [observer_before[path] for path in tracked_paths]
                 still_tracked = [item_id for drive_id, item_id in stale_ids
                                  if db.execute("SELECT 1 FROM item WHERE driveId=? AND id=?", (drive_id, item_id)).fetchone()]
