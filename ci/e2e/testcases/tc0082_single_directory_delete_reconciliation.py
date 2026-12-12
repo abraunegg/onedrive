@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import os
 import shutil
 import signal
@@ -23,7 +27,7 @@ class TestCase0082SingleDirectoryDeleteReconciliation(E2ETestCase):
         "deletions without restoring removed paths or changing surviving content"
     )
 
-    # SD-0002 is the only gated scenario. The original local-deletion flow is always run.
+    # Original flow runs for legacy selections; DI-0009 has an independent selector.
     REMOTE_SCENARIO_ID = "SD-0002"
     FEEDBACK_MARKERS = (
         "Downloading file:", "Uploading new file:", "Uploading modified file:",
@@ -33,6 +37,44 @@ class TestCase0082SingleDirectoryDeleteReconciliation(E2ETestCase):
     )
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-I-DELETE": self._dotfiles_deletion_reconciliation},
+        )
+
+    def _dotfiles_deletion_reconciliation(self, f):
+        """A genuine remote deletion must be distinguished from exclusion
+        during repeated single-directory generated reconciliation."""
+        deleted = {"delete-online.txt": "known online deletion control\n"}
+        online_hidden = {".online/keep.txt": "remote-only hidden data\n"}
+        online = {**VISIBLE, **deleted, **online_hidden}
+        f.seed(online, single=True)
+        f.configure("subject", skip=True, single=True)
+        f.sync("subject_initial", "subject", *RESYNC)
+        f.assert_payload(f.snapshot("subject_initial"), {**VISIBLE, **deleted}, "initial selected payload")
+        initial = f.database("subject_initial")
+        f.assert_tracked(initial, {**VISIBLE, **deleted}, "initial DB")
+        f.require("delete-online.txt" in initial, "deletion positive control was not tracked")
+        # Add excluded local data AFTER the initial sync, not during remote seed.
+        f.populate("subject", HIDDEN)
+        f.snapshot("before_deletion")
+        (f.target("seed") / "delete-online.txt").unlink()
+        f.sync("mutator_delete", "seed", "--upload-only")
+        remote_deleted, _ = f.verify("deleted")
+        f.require(remote_deleted == expected_payload({**VISIBLE, **online_hidden}),
+                  "genuine online deletion was not independently established")
+        for index in (1, 2):
+            phase = f"reconcile_{index}"
+            output = f.sync(phase, "subject")
+            f.enumeration(output, generated=True, phase=phase)
+            f.assert_payload(f.snapshot(phase), {**VISIBLE, **HIDDEN}, phase + " excluded local data preservation")
+            records = f.database(phase)
+            f.assert_tracked(records, VISIBLE, phase, present=True)
+            f.check("delete-online.txt" not in records, phase + ": online deletion still tracked")
+        remote_after, _ = f.verify("after")
+        f.check(remote_after == remote_deleted, "reconciliation changed surviving remote data")
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(context, case_dir_name="tc0082", ensure_refresh_token=True)
         work_dir = layout.work_dir
         log_dir = layout.log_dir

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import json
 import os
 import re
@@ -8,6 +12,7 @@ from pathlib import Path
 
 from framework.base import E2ETestCase
 from framework.context import E2EContext
+from framework.result import TestResult
 from framework.utils import command_to_string, run_command, write_text_file
 
 
@@ -267,7 +272,42 @@ class TestCase0088ConfigurationResyncPolicy(E2ETestCase):
             cli=('--skip-file', '*.tc0088different'))
         return cases
 
-    def run(self, context: E2EContext):
+    def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-J": self._dotfiles_tracked_configuration_transition},
+        )
+
+    def _dotfiles_tracked_configuration_transition(self, f):
+        """Track hidden items with filtering disabled, prove the real resync
+        gate, then enable the filter using the supported resync workflow."""
+        online = {**VISIBLE, **HIDDEN}
+        remote_before, _ = f.seed(online)
+        f.configure("subject", skip=False, children=True)
+        f.sync("initial", "subject", "--download-only", *RESYNC)
+        before = f.snapshot("before_change")
+        f.require(before == expected_payload(online), "previously tracked local baseline not established")
+        records = f.database("before_change")
+        f.require(all(p in records for p in expected_payload(online)), "hidden DB baseline not established")
+        f.set_skip("subject", True)
+        output = f.sync("without_resync", "subject", "--download-only", expected_exit=self.EXIT_RESYNC_REQUIRED)
+        f.check(self.STOP_MESSAGE in output, "expected resync-required message absent")
+        f.check(self._reported_causes(output) == {"skip_dotfiles"}, "resync required for wrong configuration cause")
+        f.check(f.snapshot("blocked") == before, "resync gate changed local payload")
+        blocked_records = f.database("blocked")
+        f.check(blocked_records == records, "resync gate changed tracked DB records")
+        f.sync("with_resync", "subject", "--download-only", *RESYNC)
+        f.assert_payload(f.snapshot("after_resync"), online, "previously tracked local payload preserved")
+        f.assert_tracked(f.database("after_resync"), VISIBLE, "post-resync DB")
+        for phase in ("reconcile_1", "reconcile_2"):
+            output = f.sync(phase, "subject", "--download-only")
+            f.enumeration(output, generated=True, phase=phase)
+            f.assert_payload(f.snapshot(phase), online, phase + " local preservation")
+            f.assert_tracked(f.database(phase), VISIBLE, phase, present=True)
+        remote_after, _ = f.verify("after")
+        f.check(remote_after == remote_before, "configuration transition changed remote data")
+
+    def _run_original(self, context: E2EContext):
         layout = self.prepare_case_layout(context, case_dir_name="tc0088")
         cases = [s for s in self._cases() if context.should_run_scenario(self.case_id, s.scenario)]
         if not cases:

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import hashlib
 import json
 import os
@@ -253,6 +257,35 @@ class TestCase0002SyncListValidation(E2ETestCase):
         os.utime(root, now)
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-B": self._dotfiles_sync_list,
+                 "DI-0009-B-EXCLUSION": self._dotfiles_explicit_exclusion},
+        )
+
+    def _dotfiles_sync_list(self, f):
+        self._dotfiles_selection(f, explicit_exclusion=False)
+
+    def _dotfiles_explicit_exclusion(self, f):
+        self._dotfiles_selection(f, explicit_exclusion=True)
+
+    def _dotfiles_selection(self, f, *, explicit_exclusion):
+        """A broad selection must not override skip_dotfiles. Explicit excludes
+        are a control, not a proposed policy for explicitly included dot paths."""
+        f.configure("subject", skip=True)
+        if explicit_exclusion:
+            write_text_file(f.conf("subject") / "sync_list",
+                            f"!.dotdir/*\n/{f.name}\n")
+        files = {**VISIBLE, **HIDDEN}
+        f.populate("subject", files)
+        f.assert_payload(f.snapshot("before"), files, "local baseline")
+        f.sync("subject_initial", "subject", *RESYNC)
+        f.assert_payload(f.snapshot("after"), files, "local data preserved")
+        f.assert_tracked(f.database("after"), VISIBLE, "selected records")
+        remote, _ = f.verify("after")
+        f.assert_payload(remote, VISIBLE, "remote selected data only")
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(
             context,
             case_dir_name=f"tc{self.case_id}",

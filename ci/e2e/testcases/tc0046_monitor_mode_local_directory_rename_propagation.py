@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import os
 from pathlib import Path
 
@@ -21,6 +25,53 @@ class TestCase0046MonitorModeLocalDirectoryRenamePropagation(MonitorModeTestCase
     XLSX_PAYLOAD_ROWS = 32
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-G-DIRECTORY": self._dotfiles_monitor_directory_into_scope,
+                 "DI-0009-H-DIRECTORY": self._dotfiles_monitor_directory_out_of_scope},
+        )
+
+    def _dotfiles_monitor_directory_into_scope(self, f):
+        self._dotfiles_directory_rename(f, into_scope=True)
+
+    def _dotfiles_monitor_directory_out_of_scope(self, f):
+        self._dotfiles_directory_rename(f, into_scope=False)
+
+    def _dotfiles_directory_rename(self, f, *, into_scope):
+        old, new = (".rename-dir", "rename-dir") if into_scope else ("rename-dir", ".rename-dir")
+        contents = {"inside.txt": "directory rename data\n", "nested/deep.txt": "deep rename data\n"}
+        before_files = {f"{old}/{p}": text for p, text in contents.items()}
+        after_files = {f"{new}/{p}": text for p, text in contents.items()}
+        f.configure("subject", skip=True, scoped=False, single=True, monitor=True)
+        f.populate("subject", {**VISIBLE, **before_files})
+        f.sync("initial", "subject", *RESYNC)
+        baseline, _ = f.verify("before")
+        f.require(baseline == expected_payload(VISIBLE if into_scope else {**VISIBLE, **before_files}),
+                  "directory rename baseline not established")
+        positive = {"event-control.txt": "visible rename control\n"}
+        def mutate():
+            (f.target("subject") / old).rename(f.target("subject") / new)
+            f.populate("subject", positive)
+        patterns = [f"Uploading new file: {f.name}/event-control.txt ... done"]
+        if into_scope:
+            patterns.extend(f"Uploading new file: {f.name}/{p} ... done" for p in after_files)
+        f.snapshot("before_mutation")
+        f.monitor("subject", "monitor_directory_rename", mutate, patterns)
+        expected = {**VISIBLE, **positive, **after_files}
+        f.assert_payload(f.snapshot("after"), expected, "local directory rename preservation")
+        wanted = expected if into_scope else {**VISIBLE, **positive}
+        f.assert_tracked(f.database("after"), wanted, "directory rename DB")
+        remote, _ = f.verify("after")
+        if into_scope:
+            f.assert_payload(remote, wanted, "directory rename into scope")
+        else:
+            f.assert_no_hidden(remote, "directory rename out of scope")
+            f.assert_files(remote, wanted, "visible controls")
+            if any(p == old or p.startswith(old + "/") for p in remote):
+                f.assert_files(remote, before_files, "retained old remote directory")
+            f.write_json("old_remote_path.json", {"retained": old in remote})
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(
             context,
             case_dir_name="tc0046",

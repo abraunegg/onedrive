@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import os
 import shutil
 import sqlite3
@@ -39,6 +43,78 @@ class TestCase0083DeltaChildrenReconciliationParity(MonitorModeTestCaseBase):
     )
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-E-NATIVE": self._dotfiles_native_parity,
+                 "DI-0009-E-CHILDREN": self._dotfiles_generated_parity,
+                 "DI-0009-I": self._dotfiles_repeated_reconciliation,
+                 "DI-0009-J-TRACKED": self._dotfiles_existing_admission},
+        )
+
+    def _dotfiles_native_parity(self, f):
+        self._dotfiles_enumeration_parity(f, generated=False, repeats=1)
+
+    def _dotfiles_generated_parity(self, f):
+        self._dotfiles_enumeration_parity(f, generated=True, repeats=1)
+
+    def _dotfiles_repeated_reconciliation(self, f):
+        self._dotfiles_enumeration_parity(f, generated=True, repeats=3)
+
+    def _dotfiles_enumeration_parity(self, f, *, generated, repeats):
+        """Both modes must reach the same expected local and DB selection.
+        Reuse the subject DB across phases and verify unchanged remote data."""
+        online = {**VISIBLE, **HIDDEN}
+        remote_before, _ = f.seed(online)
+        f.configure("subject", skip=True, children=generated)
+        for index in range(repeats):
+            phase = f"enumerate_{index + 1}"
+            output = f.sync(phase, "subject", "--download-only", *(RESYNC if index == 0 else ()))
+            f.enumeration(output, generated=generated, phase=phase)
+            f.assert_payload(f.snapshot(phase), VISIBLE, phase + " local selection parity")
+            f.assert_tracked(f.database(phase), VISIBLE, phase, present=True)
+        remote_after, _ = f.verify("after")
+        f.check(remote_after == remote_before, "enumeration altered remote payload")
+
+    def _dotfiles_existing_admission(self, f):
+        """Attempt to reproduce inconsistent admission using the real client,
+        then retain that exact database for repeated generated reconciliation.
+
+        On a corrected client the hidden rows will never be admitted. On a
+        defective client continue despite those assertion failures so we can
+        see whether the already admitted data is subsequently lost or marked N.
+        No database writes or configuration changes are used to force the bug.
+        """
+        from testcases.dotfile_scenario_support import hidden_path
+
+        online_hidden = {".online-only/keep.txt": "existing remote hidden payload\n"}
+        online = {**VISIBLE, **online_hidden}
+        baseline, _ = f.seed(online)
+        f.configure("subject", skip=True, children=True)
+        f.populate("subject", HIDDEN)
+        f.snapshot("before_admission")
+        output = f.sync("admission", "subject", *RESYNC)
+        f.enumeration(output, generated=True, phase="admission")
+        f.assert_payload(f.snapshot("admission"), {**VISIBLE, **HIDDEN}, "admission local preservation")
+        records = f.database("admission")
+        f.assert_tracked(records, VISIBLE, "admission DB", present=True)
+        remote_initial, _ = f.verify("after_admission")
+        f.check(remote_initial == baseline, "initial admission changed remote fixture")
+        admitted = {p: row for p, row in records.items() if hidden_path(p)}
+        f.write_json("admitted_hidden_records.json", admitted)
+        for index in (1, 2):
+            phase = f"repeat_{index}"
+            output = f.sync(phase, "subject")
+            f.enumeration(output, generated=True, phase=phase)
+            local = f.snapshot(phase)
+            f.assert_payload(local, {**VISIBLE, **HIDDEN}, phase + " excluded local payload preservation")
+            current = f.database(phase)
+            f.assert_tracked(current, VISIBLE, phase, present=True)
+            f.write_json(f"{phase}_previously_admitted.json", {
+                p: {"before": row, "after": current.get(p)} for p, row in admitted.items()})
+        remote_after, _ = f.verify("after_reconciliation")
+        f.check(remote_after == baseline, "repeat reconciliation changed remote fixture")
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(context, case_dir_name="tc0083", ensure_refresh_token=True)
         failures: list[str] = []
         artifacts: list[str] = []

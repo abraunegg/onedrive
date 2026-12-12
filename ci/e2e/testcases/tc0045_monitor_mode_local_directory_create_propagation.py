@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import os
 from pathlib import Path
 
@@ -21,6 +25,34 @@ class TestCase0045MonitorModeLocalDirectoryCreatePropagation(MonitorModeTestCase
     XLSX_PAYLOAD_ROWS = 32
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-F-DIRECTORY": self._dotfiles_monitor_directory_create},
+        )
+
+    def _dotfiles_monitor_directory_create(self, f):
+        """Create a populated hidden directory and a visible directory during
+        monitoring; ordinary names inside hidden parents must also be excluded."""
+        f.configure("subject", skip=True, scoped=True, single=True, monitor=True)
+        f.populate("subject", VISIBLE)
+        f.sync("initial", "subject", *RESYNC)
+        baseline, _ = f.verify("before")
+        f.require(baseline == expected_payload(VISIBLE), "directory create baseline not established")
+        hidden = {".new-dir/inside.txt": "hidden parent\n", ".new-dir/nested/deep.txt": "hidden descendant\n"}
+        positive = {"new-dir/inside.txt": "visible new directory control\n"}
+        def mutate():
+            f.populate("subject", hidden)
+            f.populate("subject", positive)
+        f.snapshot("before_mutation")
+        f.monitor("subject", "monitor_directory_create", mutate,
+                  [f"Uploading new file: {f.name}/new-dir/inside.txt ... done"])
+        expected = {**VISIBLE, **positive}
+        f.assert_payload(f.snapshot("after"), {**expected, **hidden}, "monitor local directory preservation")
+        f.assert_tracked(f.database("after"), expected, "monitor directory DB")
+        remote, _ = f.verify("after")
+        f.assert_payload(remote, expected, "monitor directory uploads")
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(
             context,
             case_dir_name="tc0045",

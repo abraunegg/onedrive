@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import os
 import re
 from pathlib import Path
@@ -27,6 +31,30 @@ class TestCase0007DownloadOnlyCleanupLocalFiles(E2ETestCase):
         ) is not None
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-K": self._dotfiles_cleanup},
+        )
+
+    def _dotfiles_cleanup(self, f):
+        """A real cleanup must remove ordinary stale data, not excluded data."""
+        online = {**VISIBLE, ".online-only/remote.txt": "remote hidden only\n"}
+        before_remote, _ = f.seed(online)
+        f.configure("subject", skip=True, single=True)
+        stale = {"stale-local.txt": "ordinary local-only data\n"}
+        f.populate("subject", {**HIDDEN, **stale})
+        f.snapshot("before_cleanup")
+        output = f.sync("cleanup", "subject", "--download-only", "--cleanup-local-files", *RESYNC)
+        for key, value in (("download_only", True), ("cleanup_local_files", True), ("upload_only", False)):
+            f.check(self._running_bool(output, key, value), f"cleanup: effective {key} not confirmed")
+        removed = re.compile(r"Removed local file: (?:\./)?" + re.escape(f.name + "/stale-local.txt") + r"(?:\s|$)")
+        f.check(removed.search(output), "cleanup positive control: stale removal not logged")
+        f.assert_payload(f.snapshot("after_cleanup"), {**VISIBLE, **HIDDEN}, "cleanup must preserve excluded local files")
+        f.assert_tracked(f.database("after_cleanup"), VISIBLE, "cleanup DB")
+        remote, _ = f.verify("after_cleanup")
+        f.check(remote == before_remote, "download-only cleanup changed online data")
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(context, case_dir_name="tc0007", ensure_refresh_token=True)
         work_dir, log_dir, state_dir = layout.work_dir, layout.log_dir, layout.state_dir
         sync_root = work_dir / "syncroot"

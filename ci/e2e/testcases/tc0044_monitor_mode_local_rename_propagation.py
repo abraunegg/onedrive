@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import os
 import signal
 import subprocess
@@ -83,6 +87,54 @@ class TestCase0044MonitorModeLocalRenamePropagation(MonitorModeTestCaseBase):
         return False
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-G-FILE": self._dotfiles_monitor_file_into_scope,
+                 "DI-0009-H-FILE": self._dotfiles_monitor_file_out_of_scope},
+        )
+
+    def _dotfiles_monitor_file_into_scope(self, f):
+        self._dotfiles_file_rename(f, into_scope=True)
+
+    def _dotfiles_monitor_file_out_of_scope(self, f):
+        self._dotfiles_file_rename(f, into_scope=False)
+
+    def _dotfiles_file_rename(self, f, *, into_scope):
+        old, new = (".rename.txt", "rename.txt") if into_scope else ("rename.txt", ".rename.txt")
+        text = "unchanged file rename payload\n"
+        initial = {**VISIBLE, old: text}
+        f.configure("subject", skip=True, scoped=False, single=True, monitor=True)
+        f.populate("subject", initial)
+        f.sync("initial", "subject", *RESYNC)
+        baseline, _ = f.verify("before")
+        online_initial = VISIBLE if into_scope else initial
+        f.require(baseline == expected_payload(online_initial), "file rename baseline not established")
+        positive = {"event-control.txt": "visible monitor control\n"}
+        def mutate():
+            (f.target("subject") / old).rename(f.target("subject") / new)
+            f.populate("subject", positive)
+        patterns = [f"Uploading new file: {f.name}/event-control.txt ... done"]
+        if into_scope:
+            patterns.append(f"Uploading new file: {f.name}/{new} ... done")
+        f.snapshot("before_mutation")
+        f.monitor("subject", "monitor_rename", mutate, patterns)
+        expected = {**VISIBLE, **positive, new: text}
+        f.assert_payload(f.snapshot("after"), expected, "local file rename preservation")
+        wanted = expected if into_scope else {**VISIBLE, **positive}
+        f.assert_tracked(f.database("after"), wanted, "file rename DB")
+        remote, _ = f.verify("after")
+        if into_scope:
+            f.assert_payload(remote, wanted, "file rename into scope")
+        else:
+            # The old visible remote object lifecycle is recorded, not assumed.
+            # If it remains, it must retain its original content.
+            f.assert_no_hidden(remote, "file rename out of scope")
+            f.assert_files(remote, wanted, "visible controls")
+            if old in remote:
+                f.assert_files(remote, {old: text}, "retained old remote file")
+            f.write_json("old_remote_path.json", {"retained": old in remote})
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(
             context,
             case_dir_name="tc0044",
