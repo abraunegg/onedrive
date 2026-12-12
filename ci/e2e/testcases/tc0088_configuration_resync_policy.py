@@ -275,7 +275,7 @@ class TestCase0088ConfigurationResyncPolicy(E2ETestCase):
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-J": self._dotfiles_tracked_configuration_transition},
+            {"CR-0111": ("Enabling skip_dotfiles requires resync and preserves excluded data", self._dotfiles_tracked_configuration_transition)},
         )
 
     def _dotfiles_tracked_configuration_transition(self, f):
@@ -290,7 +290,7 @@ class TestCase0088ConfigurationResyncPolicy(E2ETestCase):
         records = f.database("before_change")
         f.require(all(p in records for p in expected_payload(online)), "hidden DB baseline not established")
         f.set_skip("subject", True)
-        output = f.sync("without_resync", "subject", "--download-only", expected_exit=self.EXIT_RESYNC_REQUIRED)
+        output = f.sync("without_resync", "subject", "--download-only", "--verbose", expected_exit=self.EXIT_RESYNC_REQUIRED)
         f.check(self.STOP_MESSAGE in output, "expected resync-required message absent")
         f.check(self._reported_causes(output) == {"skip_dotfiles"}, "resync required for wrong configuration cause")
         f.check(f.snapshot("blocked") == before, "resync gate changed local payload")

@@ -27,8 +27,8 @@ class TestCase0046MonitorModeLocalDirectoryRenamePropagation(MonitorModeTestCase
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-G-DIRECTORY": self._dotfiles_monitor_directory_into_scope,
-                 "DI-0009-H-DIRECTORY": self._dotfiles_monitor_directory_out_of_scope},
+            {"DR-0001": ("Monitor directory rename from hidden to visible", self._dotfiles_monitor_directory_into_scope),
+                 "DR-0002": ("Monitor directory rename from visible to hidden", self._dotfiles_monitor_directory_out_of_scope)},
         )
 
     def _dotfiles_monitor_directory_into_scope(self, f):

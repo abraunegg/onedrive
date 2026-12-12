@@ -27,7 +27,7 @@ class TestCase0082SingleDirectoryDeleteReconciliation(E2ETestCase):
         "deletions without restoring removed paths or changing surviving content"
     )
 
-    # Original flow runs for legacy selections; DI-0009 has an independent selector.
+    # Original flow runs for legacy selections; the dotfile scenario has an independent selector.
     REMOTE_SCENARIO_ID = "SD-0002"
     FEEDBACK_MARKERS = (
         "Downloading file:", "Uploading new file:", "Uploading modified file:",
@@ -39,7 +39,7 @@ class TestCase0082SingleDirectoryDeleteReconciliation(E2ETestCase):
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-I-DELETE": self._dotfiles_deletion_reconciliation},
+            {"SD-0003": ("Single-directory reconciliation distinguishes deletion from dotfile exclusion", self._dotfiles_deletion_reconciliation)},
         )
 
     def _dotfiles_deletion_reconciliation(self, f):

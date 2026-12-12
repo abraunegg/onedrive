@@ -25,8 +25,8 @@ class TestCase0013SkipDotfilesValidation(E2ETestCase):
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-A": self._dotfiles_nested_local,
-                 "DI-0009-D": self._dotfiles_remote_native},
+            {"DF-0001": ("Local hidden files and populated dot-directory exclusion", self._dotfiles_nested_local),
+                 "DF-0002": ("Native delta excludes hidden files and directories", self._dotfiles_remote_native)},
         )
 
     def _dotfiles_nested_local(self, f):

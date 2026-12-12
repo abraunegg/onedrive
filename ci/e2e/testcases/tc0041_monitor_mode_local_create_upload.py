@@ -89,7 +89,7 @@ class TestCase0041MonitorModeLocalCreateUpload(MonitorModeTestCaseBase):
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-F-FILE": self._dotfiles_monitor_file_create},
+            {"MC-0001": ("Monitor excludes newly created hidden files", self._dotfiles_monitor_file_create)},
         )
 
     def _dotfiles_monitor_file_create(self, f):

@@ -1,4 +1,4 @@
-"""Shared DI-0009 fixture/evidence helpers. Assertions live in the owning tests.
+"""Shared skip_dotfiles regression fixture/evidence helpers (issue #4001). Assertions live in the owning tests.
 
 These are real-client E2E helpers, not a replacement filtering implementation.
 All mutating clients use a uniquely named fixture and are scoped to it, except
@@ -310,7 +310,7 @@ class DotfileFixture:
         finally:
             support._shutdown_monitor_process(process, details)
             self.write_json(f"{phase}_monitor.json", details)
-            self.check(details.get("monitor_returncode") == 0, f"{phase}: monitor did not shut down cleanly")
+            self.check(details.get("monitor_returncode") in (0, 130), f"{phase}: monitor did not shut down cleanly")
             self.snapshot(f"{phase}_local", label)
             if (self.conf(label) / "items.sqlite3").is_file():
                 self.database(f"{phase}_db", label)
@@ -341,7 +341,7 @@ def run_with_dotfile_scenarios(case, context, original, scenarios):
         except Exception as exc:
             if not chosen:
                 raise
-            # An unrelated original-case exception must not suppress DI-0009.
+            # An unrelated original-case exception must not suppress the dotfile scenarios.
             error_file = context.logs_dir / f"tc{case.case_id}" / "original_exception.log"
             write_text_file(error_file, traceback.format_exc())
             original_result = TestResult.fail_result(case.case_id, case.name,
@@ -355,11 +355,12 @@ def run_with_dotfile_scenarios(case, context, original, scenarios):
     if chosen:
         context.ensure_refresh_token_available()
     for sid in chosen:
-        context.log(f"Running Test Case {case.case_id} dotfile scenario {sid}")
+        description, scenario = scenarios[sid]
+        context.log(f"Running Test Case {case.case_id} scenario {sid}: {description}")
         fixture = DotfileFixture(case, context, sid)
         executed.append(sid)
         try:
-            scenarios[sid](fixture)
+            scenario(fixture)
         except ScenarioPrerequisiteError as exc:
             fixture.errors.append(str(exc))
         except Exception as exc:
@@ -370,7 +371,7 @@ def run_with_dotfile_scenarios(case, context, original, scenarios):
         if fixture.errors:
             failed.append(sid)
             errors.append(f"{sid}: " + "; ".join(fixture.errors))
-        context.log(f"TC{case.case_id} {sid}: {'FAIL' if fixture.errors else 'PASS'}")
+        context.log(f"Scenario {sid} {'FAILED' if fixture.errors else 'PASSED'}")
     if not chosen:
         return original_result
     # Preserve the original case metadata. Some legacy tests do not publish

@@ -33,7 +33,7 @@ class TestCase0007DownloadOnlyCleanupLocalFiles(E2ETestCase):
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-K": self._dotfiles_cleanup},
+            {"CL-0001": ("Download-only cleanup retains excluded hidden data", self._dotfiles_cleanup)},
         )
 
     def _dotfiles_cleanup(self, f):

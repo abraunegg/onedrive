@@ -45,10 +45,10 @@ class TestCase0083DeltaChildrenReconciliationParity(MonitorModeTestCaseBase):
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-E-NATIVE": self._dotfiles_native_parity,
-                 "DI-0009-E-CHILDREN": self._dotfiles_generated_parity,
-                 "DI-0009-I": self._dotfiles_repeated_reconciliation,
-                 "DI-0009-J-TRACKED": self._dotfiles_existing_admission},
+            {"CH-0003": ("Native delta dotfile filtering parity", self._dotfiles_native_parity),
+                 "CH-0004": ("Generated children dotfile filtering parity", self._dotfiles_generated_parity),
+                 "CH-0005": ("Repeated generated reconciliation preserves excluded data", self._dotfiles_repeated_reconciliation),
+                 "CH-0006": ("Initial dotfile selection and repeated reconciliation preserve local and remote payload", self._dotfiles_existing_admission)},
         )
 
     def _dotfiles_native_parity(self, f):

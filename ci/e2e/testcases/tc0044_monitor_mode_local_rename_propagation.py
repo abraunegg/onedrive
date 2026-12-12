@@ -89,8 +89,8 @@ class TestCase0044MonitorModeLocalRenamePropagation(MonitorModeTestCaseBase):
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-G-FILE": self._dotfiles_monitor_file_into_scope,
-                 "DI-0009-H-FILE": self._dotfiles_monitor_file_out_of_scope},
+            {"MR-0001": ("Monitor file rename from hidden to visible", self._dotfiles_monitor_file_into_scope),
+                 "MR-0002": ("Monitor file rename from visible to hidden", self._dotfiles_monitor_file_out_of_scope)},
         )
 
     def _dotfiles_monitor_file_into_scope(self, f):

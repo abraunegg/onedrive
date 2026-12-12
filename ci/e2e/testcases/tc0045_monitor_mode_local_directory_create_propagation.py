@@ -27,7 +27,7 @@ class TestCase0045MonitorModeLocalDirectoryCreatePropagation(MonitorModeTestCase
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-F-DIRECTORY": self._dotfiles_monitor_directory_create},
+            {"DC-0001": ("Monitor excludes newly created populated dot-directory", self._dotfiles_monitor_directory_create)},
         )
 
     def _dotfiles_monitor_directory_create(self, f):

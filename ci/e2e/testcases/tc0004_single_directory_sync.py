@@ -25,7 +25,7 @@ class TestCase0004SingleDirectorySync(E2ETestCase):
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-C": self._dotfiles_single_directory},
+            {"SD-0001": ("Single-directory sync preserves excluded local hidden data", self._dotfiles_single_directory)},
         )
 
     def _dotfiles_single_directory(self, f):

@@ -259,8 +259,8 @@ class TestCase0002SyncListValidation(E2ETestCase):
     def run(self, context: E2EContext) -> TestResult:
         return run_with_dotfile_scenarios(
             self, context, self._run_original,
-            {"DI-0009-B": self._dotfiles_sync_list,
-                 "DI-0009-B-EXCLUSION": self._dotfiles_explicit_exclusion},
+            {"SL-0050": ("Broad sync_list inclusion respects skip_dotfiles", self._dotfiles_sync_list),
+                 "SL-0051": ("Explicit directory exclusion and skip_dotfiles remain independent", self._dotfiles_explicit_exclusion)},
         )
 
     def _dotfiles_sync_list(self, f):
