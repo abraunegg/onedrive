@@ -168,6 +168,8 @@ class SyncEngine {
 	ApplicationConfig appConfig;
 	ItemDatabase itemDB;
 	ClientSideFiltering selectiveSync;
+	string accountDisplayName;
+	string accountEmail;
 
 	// Monitor coordination hooks. These remain null outside --monitor mode.
 	// SyncEngine can request an observation capture/query and declare exact
@@ -973,10 +975,25 @@ class SyncEngine {
 			}
 		}
 
+		accountDisplayName = "";
+		accountEmail = "";
+
 		// If the JSON response is a correct JSON object, and has an 'id' we can set these details
 		if ((defaultOneDriveDriveDetails.type() == JSONType.object) && (hasId(defaultOneDriveDriveDetails))) {
 			if (debugLogging) {addLogEntry("OneDrive Account Default Drive Details:      " ~ sanitiseJSONItem(defaultOneDriveDriveDetails), ["debug"]);}
 			appConfig.accountType = defaultOneDriveDriveDetails["driveType"].str;
+			if (("owner" in defaultOneDriveDriveDetails) &&
+				(defaultOneDriveDriveDetails["owner"].type() == JSONType.object) &&
+				("user" in defaultOneDriveDriveDetails["owner"]) &&
+				(defaultOneDriveDriveDetails["owner"]["user"].type() == JSONType.object)) {
+				auto owner = defaultOneDriveDriveDetails["owner"]["user"];
+				if (("displayName" in owner) && (owner["displayName"].type() == JSONType.string)) {
+					accountDisplayName = owner["displayName"].str;
+				}
+				if (("email" in owner) && (owner["email"].type() == JSONType.string)) {
+					accountEmail = owner["email"].str;
+				}
+			}
 
 			// Issue #3115 - Validate driveId length
 			// What account type is this?
