@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import os
 from pathlib import Path
 
@@ -19,6 +23,38 @@ class TestCase0013SkipDotfilesValidation(E2ETestCase):
         write_onedrive_config(config_path, "# tc0013 config\nbypass_data_preservation = \"true\"\nskip_dotfiles = \"true\"\n")
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-A": self._dotfiles_nested_local,
+                 "DI-0009-D": self._dotfiles_remote_native},
+        )
+
+    def _dotfiles_nested_local(self, f):
+        """No sync_list: verify the basic exclusion contract with deep paths.
+        Upload-only/no-remote-delete prevents mutations outside this fixture."""
+        f.configure("subject", skip=True, scoped=False)
+        files = {**VISIBLE, **HIDDEN}
+        f.populate("subject", files)
+        f.assert_payload(f.snapshot("before"), files, "local baseline")
+        f.sync("subject_initial", "subject", "--upload-only", "--no-remote-delete", *RESYNC)
+        f.assert_payload(f.snapshot("after"), files, "local data preserved")
+        f.assert_tracked(f.database("after"), VISIBLE, "basic exclusion DB")
+        remote, _ = f.verify("after")
+        f.assert_payload(remote, VISIBLE, "basic exclusion remote")
+
+    def _dotfiles_remote_native(self, f):
+        """Seed hidden content independently, then receive it via native delta."""
+        before, _ = f.seed({**VISIBLE, **HIDDEN})
+        f.configure("subject", skip=True)
+        f.snapshot("before")
+        output = f.sync("subject_initial", "subject", "--download-only", *RESYNC)
+        f.enumeration(output, generated=False, phase="native download")
+        f.assert_payload(f.snapshot("after"), VISIBLE, "native hidden exclusion")
+        f.assert_tracked(f.database("after"), VISIBLE, "native DB")
+        remote, _ = f.verify("after")
+        f.check(remote == before, "native download altered remote fixture")
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(
             context,
             case_dir_name="tc0013",

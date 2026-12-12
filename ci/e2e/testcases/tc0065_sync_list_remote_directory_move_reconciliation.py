@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import os
 import re
 import sqlite3
@@ -2880,6 +2884,76 @@ class TestCase0065SyncListRemoteDirectoryMoveReconciliation(MonitorModeTestCaseB
         return finish()
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-G-REMOTE": self._dotfiles_remote_move_into_scope,
+                 "DI-0009-H-REMOTE": self._dotfiles_remote_move_out_of_scope},
+        )
+
+    def _dotfiles_remote_move_into_scope(self, f):
+        self._dotfiles_remote_move(f, into_scope=True)
+
+    def _dotfiles_remote_move_out_of_scope(self, f):
+        self._dotfiles_remote_move(f, into_scope=False)
+
+    def _dotfiles_remote_move(self, f, *, into_scope):
+        """Use a genuine monitored move, not a delete/reupload approximation.
+        The observer has a broad sync_list and a previously populated DB."""
+        old = ".incoming/Populated" if into_scope else "incoming/Populated"
+        new = "incoming/Populated" if into_scope else ".incoming/Populated"
+        data = {"inside.txt": "remote move data\n", "nested/deep.txt": "deep remote move data\n"}
+        old_files = {f"{old}/{p}": text for p, text in data.items()}
+        new_files = {f"{new}/{p}": text for p, text in data.items()}
+        # Keep both destination parents online so a real parent change is tested.
+        controls = {**VISIBLE, "incoming/anchor.txt": "visible anchor\n"}
+        hidden_anchor = {".incoming/anchor.txt": "hidden anchor\n"}
+        initial = {**controls, **hidden_anchor, **old_files}
+        remote_initial, identities_before = f.seed(initial, monitor=True, single=True)
+        f.configure("subject", skip=True)
+        f.sync("observer_initial", "subject", *RESYNC)
+        observer_expected = controls if into_scope else {**controls, **old_files}
+        initial_local = f.snapshot("observer_initial")
+        f.assert_payload(initial_local, observer_expected, "observer initial selection")
+        f.assert_tracked(f.database("observer_initial"), observer_expected, "observer initial DB")
+        remote_before_move, before_move_records = f.verify("before_move")
+        f.check(remote_before_move == remote_initial, "observer initial sync changed remote fixture")
+        f.write_json("before_move_identities.json", {
+            p: {"driveId": row["driveId"], "id": row["id"]}
+            for p, row in before_move_records.items()})
+        def mutate():
+            (f.target("seed") / old).rename(f.target("seed") / new)
+        f.monitor("seed", "remote_move", mutate,
+                  [f"[M] Local item moved: ./{f.name}/{old} -> ./{f.name}/{new}",
+                   f"Moving ./{f.name}/{old} to ./{f.name}/{new}"], "--upload-only")
+        remote_moved, identities_moved = f.verify("moved")
+        moved_expected = {**controls, **hidden_anchor, **new_files}
+        f.require(remote_moved == expected_payload(moved_expected), "remote move did not establish expected payload")
+        def identity(record):
+            return (record.get("driveId"), record.get("id"))
+        for suffix in ("", "/inside.txt", "/nested", "/nested/deep.txt"):
+            f.require(old + suffix in identities_before and new + suffix in identities_moved and
+                      identity(identities_before[old + suffix]) == identity(identities_moved[new + suffix]),
+                      f"remote move did not preserve DriveItem identity for {suffix or 'directory'}")
+        for phase in ("observer_reconcile", "observer_converge"):
+            f.sync(phase, "subject")
+            local = f.snapshot(phase)
+            wanted = {**controls, **new_files} if into_scope else controls
+            if into_scope:
+                f.assert_payload(local, wanted, phase + " visible payload")
+            else:
+                f.assert_files(local, wanted, phase + " visible controls")
+            f.assert_no_hidden(local, phase + " hidden boundary")
+            f.assert_tracked(f.database(phase), wanted, phase + " DB")
+            if not into_scope and any(p == old or p.startswith(old + "/") for p in local):
+                # The lifecycle of a previously visible local copy is a
+                # separate policy; if retained, require its payload intact.
+                f.assert_files(local, old_files, phase + " retained previous local data")
+        after, after_records = f.verify("after_observer")
+        f.check(after == remote_moved, "observer reconciliation changed remote payload")
+        f.check({p: identity(r) for p, r in after_records.items()} ==
+                {p: identity(r) for p, r in identities_moved.items()}, "observer changed remote item identities")
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(
             context,
             case_dir_name="tc0065",

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import os
 import signal
 import subprocess
@@ -83,6 +87,33 @@ class TestCase0041MonitorModeLocalCreateUpload(MonitorModeTestCaseBase):
         return False
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-F-FILE": self._dotfiles_monitor_file_create},
+        )
+
+    def _dotfiles_monitor_file_create(self, f):
+        """Create hidden and visible files while the monitor is active."""
+        f.configure("subject", skip=True, scoped=True, single=True, monitor=True)
+        f.populate("subject", VISIBLE)
+        f.sync("initial", "subject", *RESYNC)
+        baseline, _ = f.verify("before")
+        f.require(baseline == expected_payload(VISIBLE), "monitor baseline not established")
+        hidden = {".new-hidden.txt": "hidden monitor file\n", "normal/.new-hidden.txt": "nested hidden monitor file\n"}
+        positive = {"event-control.txt": "visible monitor file\n"}
+        def mutate():
+            f.populate("subject", hidden)
+            f.populate("subject", positive)
+        f.snapshot("before_mutation")
+        f.monitor("subject", "monitor_create", mutate,
+                  [f"Uploading new file: {f.name}/event-control.txt ... done"])
+        expected = {**VISIBLE, **positive}
+        f.assert_payload(f.snapshot("after"), {**expected, **hidden}, "monitor local files")
+        f.assert_tracked(f.database("after"), expected, "monitor file DB")
+        remote, _ = f.verify("after")
+        f.assert_payload(remote, expected, "monitor file uploads")
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(
             context,
             case_dir_name="tc0041",

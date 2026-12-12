@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from testcases.dotfile_scenario_support import (
+    HIDDEN, RESYNC, VISIBLE, expected_payload, run_with_dotfile_scenarios,
+)
+
 import os
 from pathlib import Path
 
@@ -19,6 +23,31 @@ class TestCase0004SingleDirectorySync(E2ETestCase):
         write_onedrive_config(config_path, "# tc0004 config\nbypass_data_preservation = \"true\"\n")
 
     def run(self, context: E2EContext) -> TestResult:
+        return run_with_dotfile_scenarios(
+            self, context, self._run_original,
+            {"DI-0009-C": self._dotfiles_single_directory},
+        )
+
+    def _dotfiles_single_directory(self, f):
+        """Exercise an existing online target, inclusive sync_list and the
+        generated reconciliation path together with local hidden payload."""
+        f.seed(VISIBLE)
+        f.configure("subject", skip=True, single=True)
+        added = {"local-new.txt": "new selected file\n"}
+        f.populate("subject", {**HIDDEN, **added})
+        sibling = f.root("subject") / (f.name + "_OUTSIDE") / "keep.txt"
+        write_text_file(sibling, "outside target\n")
+        f.snapshot("before")
+        output = f.sync("subject_initial", "subject", *RESYNC)
+        f.enumeration(output, generated=True, phase="single-directory initial")
+        expected = {**VISIBLE, **added}
+        f.assert_payload(f.snapshot("after"), {**expected, **HIDDEN}, "local single-directory payload")
+        f.check(sibling.is_file() and sibling.read_bytes() == b"outside target\n", "outside subtree changed")
+        f.assert_tracked(f.database("after"), expected, "single-directory DB")
+        remote, _ = f.verify("after")
+        f.assert_payload(remote, expected, "remote single-directory payload")
+
+    def _run_original(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(
             context,
             case_dir_name="tc0004",
