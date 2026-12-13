@@ -6,6 +6,7 @@ from pathlib import Path
 
 from framework.base import E2ETestCase
 from framework.context import E2EContext
+from framework.document_replacement import mtime_scenarios, run_document_scenario
 from framework.manifest import build_manifest, write_manifest
 from framework.result import TestResult
 from framework.utils import (
@@ -43,7 +44,7 @@ class TestCase0037MtimeOnlyLocalChangeHandling(E2ETestCase):
     case_id = "0037"
     name = "mtime-only Microsoft file change handling"
     description = (
-        "Validate mtime-only local XLSX, PDF, PNG and JPEG changes across initial simple upload, "
+        "Validate mtime-only local TXT, HTML, HTM, ASPX, DOCX, XLSX, PDF, PNG and JPEG changes across initial simple upload, "
         "automatic session upload for files larger than 4 MiB, and forced session upload behaviour "
         "without changing file content"
     )
@@ -1077,6 +1078,20 @@ class TestCase0037MtimeOnlyLocalChangeHandling(E2ETestCase):
                 artifacts=artifacts,
             )
             scenario_id = scenario["scenario_id"]
+            executed_scenario_ids.append(scenario_id)
+            details[scenario_id] = scenario_details
+            details[f"{scenario_id}_passed"] = passed
+            details[f"{scenario_id}_message"] = message
+            if not passed:
+                failed_scenarios.append(scenario_id)
+
+        for scenario_id, kind, size, forced in mtime_scenarios():
+            if not context.should_run_scenario(self.case_id, scenario_id):
+                continue
+            passed, message, scenario_details = run_document_scenario(
+                context, self.case_id, scenario_id, kind, size, forced,
+                case_work_dir, case_log_dir, state_dir, artifacts, mtime_only=True,
+            )
             executed_scenario_ids.append(scenario_id)
             details[scenario_id] = scenario_details
             details[f"{scenario_id}_passed"] = passed

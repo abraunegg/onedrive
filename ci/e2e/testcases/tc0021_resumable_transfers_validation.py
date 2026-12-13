@@ -12,6 +12,8 @@ from pathlib import Path
 
 from framework.base import E2ETestCase
 from framework.context import E2EContext
+from framework.document_fixture import MULTI
+from framework.document_replacement import multifragment_scenarios, run_document_scenario
 from framework.manifest import build_manifest, write_manifest
 from framework.result import TestResult
 from framework.utils import CommandResult, command_to_string, reset_directory, write_onedrive_config, write_text_file
@@ -40,7 +42,7 @@ class ScenarioResult:
 class TestCase0021ResumableTransfersValidation(E2ETestCase):
     case_id = "0021"
     name = "resumable transfers validation"
-    description = "Validate resumable transfers, source identity, and modified multi-fragment XLSX/PDF/PNG upload-session replacement"
+    description = "Validate resumable transfers, source identity, and modified multi-fragment document/image upload-session replacement"
 
     LARGE_FILE_SIZE = 100 * 1024 * 1024
     INTERRUPT_THRESHOLD_PERCENT = 15.0
@@ -3612,6 +3614,20 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
                     upload_source_change_state_dir,
                 )
             )
+
+        for scenario_id, kind in multifragment_scenarios():
+            if not context.should_run_scenario(self.case_id, scenario_id):
+                continue
+            document_artifacts: list[str] = []
+            passed, message, scenario_details = run_document_scenario(
+                context, self.case_id, scenario_id, kind, MULTI, False,
+                case_work_dir, case_log_dir, state_dir, document_artifacts,
+                multifragment=True,
+            )
+            results.append(ScenarioResult(
+                scenario_id, f"modified multi-fragment {kind.upper()} upload-session replacement",
+                passed, "" if passed else message, document_artifacts, scenario_details,
+            ))
 
         failed = [result for result in results if not result.passed]
         artifacts: list[str] = []
