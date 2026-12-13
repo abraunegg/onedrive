@@ -306,6 +306,8 @@ class SyncEngine {
 	long processedCount;
 	// Are we creating a simulated /delta response? This is critically important in terms of how we 'update' the database
 	bool generatedSimulatedDeltaResponse = false;
+	// An incremental subtree discovery must complete its downloads before committing the deltaLink.
+	private bool nativeSubtreeDiscoveryPerformed = false;
 	// Native Full Scan True Up presence tracking. The tokenless /delta response is
 	// authoritative for online presence, so keep only the database item IDs that
 	// have not yet been observed. Do not use persistent syncStatus writes for this
@@ -1669,6 +1671,7 @@ class SyncEngine {
 		// Reset response-type flags
 		addLogEntry("Reset generatedSimulatedDeltaResponse as 'false'", ["debug"]);
 		generatedSimulatedDeltaResponse = false;
+		nativeSubtreeDiscoveryPerformed = false;
 		nativeFullScanPresenceTrackingActive = false;
 		nativeFullScanPresenceCandidates = null;
 		nativeFullScanPresenceOrder = [];
@@ -1801,6 +1804,22 @@ class SyncEngine {
 					if (debugLogging) {addLogEntry("Using cached deltaLink", ["debug"]);}
 				}
 			}
+
+			// A native incremental delta may report a directory moving out of an
+			// excluded dot-directory without reporting its unchanged descendants.
+			// A tokenless scan already enumerates those descendants; generated delta
+			// already traverses /children. Neither needs this supplemental discovery.
+			bool discoverNativeSubtrees = !currentDeltaLink.empty && !uploadOnly &&
+				appConfig.getValueBool("skip_dotfiles") &&
+				!appConfig.getValueBool("mirror_local_state") &&
+				normaliseDisplaySyncStatusDriveId(driveIdToQuery) == appConfig.defaultDriveId;
+			struct NativeSubtreeCandidate {
+				string parentId;
+				string name;
+				bool newlyAdmitted;
+			}
+			NativeSubtreeCandidate[string] nativeSubtreeCandidates;
+			bool[string] nativeDeltaParentsWithChildren;
 
 			// Dynamic output for non-verbose and verbose run so that the user knows something is being retrieved from the OneDrive API
 			if (appConfig.verbosityCount == 0) {
@@ -1966,12 +1985,44 @@ class SyncEngine {
 					// total submitted count once enumeration has progressed.
 					size_t queuedJSONItemsBeforeProcessing = jsonItemsToProcess.length;
 
+					// Capture admission before the sync_list filter can create the DB record.
+					string discoveryCandidateId;
+					NativeSubtreeCandidate discoveryCandidate;
+					if (discoverNativeSubtrees && hasId(onedriveJSONItem) &&
+						hasParentReferenceDriveId(onedriveJSONItem) && hasParentReferenceId(onedriveJSONItem) &&
+						!isItemDeleted(onedriveJSONItem) &&
+						normaliseDisplaySyncStatusDriveId(onedriveJSONItem["parentReference"]["driveId"].str) == appConfig.defaultDriveId) {
+						string parentId = onedriveJSONItem["parentReference"]["id"].str;
+						nativeDeltaParentsWithChildren[parentId] = true;
+						if (hasName(onedriveJSONItem) && isPopulatedNativeDeltaFolder(onedriveJSONItem) &&
+							!isItemRoot(onedriveJSONItem) && !isItemRemote(onedriveJSONItem)) {
+							string folderId = onedriveJSONItem["id"].str;
+							Item trackedFolder;
+							bool alreadyTracked = itemDB.selectById(appConfig.defaultDriveId, folderId, trackedFolder);
+							// Also allow a replay of an already admitted directory event after
+							// an incomplete discovery. Ordinary known moves/renames are not candidates.
+							bool replayedAdmission = alreadyTracked && trackedFolder.type == ItemType.dir &&
+								trackedFolder.parentId == parentId && trackedFolder.name == onedriveJSONItem["name"].str &&
+								hasETag(onedriveJSONItem) && trackedFolder.eTag == onedriveJSONItem["eTag"].str;
+							if (!alreadyTracked || replayedAdmission) {
+								discoveryCandidateId = folderId;
+								discoveryCandidate = NativeSubtreeCandidate(parentId, onedriveJSONItem["name"].str, !alreadyTracked);
+							}
+						}
+					}
+
 					// Process the received OneDrive object item JSON for this JSON bundle
 					// This will determine its initial applicability and perform some initial processing on the JSON if required
 					processDeltaJSONItem(onedriveJSONItem, nrChanges, changeCount, responseBundleCount, singleDirectoryScope);
 
 					if (jsonItemsToProcess.length > queuedJSONItemsBeforeProcessing) {
 						nativeDeltaItemsSubmittedForProcessing += cast(long)(jsonItemsToProcess.length - queuedJSONItemsBeforeProcessing);
+						if (!discoveryCandidateId.empty) {
+							if (auto previous = discoveryCandidateId in nativeSubtreeCandidates) {
+								discoveryCandidate.newlyAdmitted = discoveryCandidate.newlyAdmitted || previous.newlyAdmitted;
+							}
+							nativeSubtreeCandidates[discoveryCandidateId] = discoveryCandidate;
+						}
 					}
 				}
 
@@ -2026,6 +2077,54 @@ class SyncEngine {
 			// ended. For normal small incremental responses (<500 applicable items)
 			// this preserves the existing enumerate-then-reconcile ordering exactly.
 			processJSONItemsInBoundedBatches(nativeDeltaBatchesProcessed, true);
+
+			// Wait until native delta has reconciled the parent identities and moves.
+			// The supplemental traversal is not a generated authoritative response and
+			// must not modify syncStatus or infer deletions from absent children.
+			if (!exitHandlerTriggered && nativeSubtreeCandidates.length > 0) {
+				bool[string] visitedFolders;
+				bool[string] submittedItems;
+				// Do not submit a second transfer for an item already queued by native delta.
+				foreach (pending; fileJSONItemsToDownload) {
+					if (hasId(pending) && hasParentReferenceDriveId(pending) &&
+						normaliseDisplaySyncStatusDriveId(pending["parentReference"]["driveId"].str) == appConfig.defaultDriveId) {
+						submittedItems[pending["id"].str] = true;
+					}
+				}
+				foreach (pending; idsToDelete) {
+					if (pending[0] == appConfig.defaultDriveId) submittedItems[pending[1]] = true;
+				}
+				OneDriveApi subtreeApi;
+				scope(exit) { if (subtreeApi !is null) subtreeApi.releaseCurlEngine(); }
+				foreach (folderId, candidate; nativeSubtreeCandidates) {
+					if (exitHandlerTriggered) break;
+					// An unchanged, known ancestor with children in this delta is not a
+					// discovery root. This avoids traversing the account's ancestor tree
+					// on ordinary incremental file changes.
+					if (!candidate.newlyAdmitted && (folderId in nativeDeltaParentsWithChildren) !is null) continue;
+					if ((folderId in submittedItems) !is null) continue;
+					Item folder;
+					if (!itemDB.selectById(appConfig.defaultDriveId, folderId, folder) || folder.type != ItemType.dir ||
+						folder.parentId != candidate.parentId || folder.name != candidate.name) continue;
+					string folderPath = computeItemPath(folder.driveId, folder.id);
+					if (pathExcludedByDotfiles(folderPath) || pathIsProtectedByNoSync(folderPath)) continue;
+					// A known directory absent locally may represent a legitimate local
+					// departure, not an incomplete discovery. Leave that to normal sync.
+					if (!candidate.newlyAdmitted && !dryRun && !exists(folderPath)) continue;
+					if (subtreeApi is null) {
+						subtreeApi = new OneDriveApi(appConfig);
+						subtreeApi.initialise();
+					}
+					if (!discoverNativeDeltaSubtree(subtreeApi, folderId, visitedFolders, submittedItems,
+						jsonItemsReceived, nativeDeltaItemsSubmittedForProcessing, nativeDeltaBatchesProcessed, responseBundleCount)) {
+						if (!exitHandlerTriggered) {
+							addLogEntry("ERROR: Incomplete native delta directory discovery; retaining the previous deltaLink", ["error", "notify"]);
+							forceExit();
+						}
+						break;
+					}
+				}
+			}
 
 			if ((appConfig.verbosityCount != 0) && verboseLogging && !exitHandlerTriggered) {addLogEntry("Finished processing /delta JSON response from the OneDrive API", ["verbose"]);}
 
@@ -2334,6 +2433,80 @@ class SyncEngine {
 			// Combine module name & running Function
 			displayFunctionProcessingTime(thisFunctionName, functionStartTime, Clock.currTime(), logKey);
 		}
+	}
+
+	// A missing childCount is not proof of an empty directory.
+	private bool isPopulatedNativeDeltaFolder(const ref JSONValue item) {
+		if (!isItemFolder(item)) return false;
+		return ("childCount" in item["folder"]) == null ||
+			item["folder"]["childCount"].type() != JSONType.integer || item["folder"]["childCount"].integer > 0;
+	}
+
+	// Discover unchanged descendants of an eligible directory returned by native
+	// incremental delta. Submit live children through normal native filtering and
+	// bounded reconciliation; do not switch to generated-delta presence semantics.
+	private bool discoverNativeDeltaSubtree(OneDriveApi apiInstance, string folderId,
+		ref bool[string] visitedFolders, ref bool[string] submittedItems,
+		ref long jsonItemsReceived, ref long itemsSubmittedForProcessing, ref long batchesProcessed, long responseBundleCount) {
+		if (exitHandlerTriggered) return false;
+		if ((folderId in visitedFolders) !is null) return true;
+		visitedFolders[folderId] = true;
+		Item folder;
+		if (!itemDB.selectById(appConfig.defaultDriveId, folderId, folder) || folder.type != ItemType.dir) return true;
+		string folderPath = computeItemPath(folder.driveId, folder.id);
+		if (pathExcludedByDotfiles(folderPath) || pathIsProtectedByNoSync(folderPath) ||
+			(folderId in skippedItems) || (folderId in noSyncProtectedItems)) return true;
+		if (!dryRun && (!exists(folderPath) || !isDir(folderPath))) {
+			// Do not race a pending local rename/delete in monitor mode.
+			if (capturePendingLocalChanges !is null) capturePendingLocalChanges("sync.native_subtree_discovery");
+			if (hasPendingLocalDeparture !is null && hasPendingLocalDeparture(folderPath)) return true;
+			if (!exists(folderPath) || !isDir(folderPath)) return false;
+		}
+
+		nativeSubtreeDiscoveryPerformed = true;
+		if (verboseLogging) {addLogEntry("Discovering descendants of newly eligible native delta directory: " ~ folderPath, ["verbose"]);}
+		string nextLink;
+		while (true) {
+			if (exitHandlerTriggered) return false;
+			JSONValue response;
+			try {
+				response = apiInstance.listChildren(folder.driveId, folder.id, nextLink);
+			} catch (OneDriveException exception) {
+				displayOneDriveErrorMessage(exception.msg, "discoverNativeDeltaSubtree");
+				return false;
+			}
+			if (!hasValidValueArray(response)) return false;
+			string[] childFolders;
+			foreach (child; response["value"].array) {
+				if (exitHandlerTriggered) return false;
+				if (!hasId(child) || !hasName(child) || !hasParentReferenceDriveId(child) || !hasParentReferenceId(child) ||
+					isItemDeleted(child) || isItemRoot(child) || child["parentReference"]["id"].str != folderId ||
+					normaliseDisplaySyncStatusDriveId(child["parentReference"]["driveId"].str) != folder.driveId) return false;
+				string childId = child["id"].str;
+				if ((childId in submittedItems) !is null) continue;
+				submittedItems[childId] = true;
+				jsonItemsReceived++;
+				size_t queuedBefore = jsonItemsToProcess.length;
+				processDeltaJSONItem(child, jsonItemsReceived, cast(int)jsonItemsReceived, responseBundleCount, singleDirectoryScope);
+				if (jsonItemsToProcess.length > queuedBefore) {
+					itemsSubmittedForProcessing += cast(long)(jsonItemsToProcess.length - queuedBefore);
+					if (isPopulatedNativeDeltaFolder(child) && !isItemRemote(child)) childFolders ~= childId;
+				}
+				processJSONItemsInBoundedBatches(batchesProcessed, false);
+			}
+			// Reconcile this level before following any child directory identities.
+			processJSONItemsInBoundedBatches(batchesProcessed, true);
+			if (exitHandlerTriggered) return false;
+			foreach (childFolderId; childFolders) {
+				if (!discoverNativeDeltaSubtree(apiInstance, childFolderId, visitedFolders, submittedItems,
+					jsonItemsReceived, itemsSubmittedForProcessing, batchesProcessed, responseBundleCount)) return false;
+			}
+			if (("@odata.nextLink" in response) == null) break;
+			if (response["@odata.nextLink"].type() != JSONType.string || response["@odata.nextLink"].str.empty ||
+				response["@odata.nextLink"].str == nextLink) return false;
+			nextLink = response["@odata.nextLink"].str;
+		}
+		return true;
 	}
 
 	// Submit one item from a generated /children enumeration into the same bounded
@@ -3733,6 +3906,16 @@ class SyncEngine {
 		}
 		if (!noSyncProtectedItems.empty) {
 			noSyncProtectedItems.clear();
+		}
+
+		// Do not commit an incremental checkpoint if a supplemental subtree transfer
+		// failed. The original directory event must remain available for retry.
+		if (nativeSubtreeDiscoveryPerformed && !fileDownloadFailures.empty) {
+			addLogEntry("Retaining the previous deltaLink because native delta directory discovery downloads did not complete", ["verbose"]);
+			deltaLinkCache.driveId = null;
+			deltaLinkCache.itemId = null;
+			deltaLinkCache.latestDeltaLink = null;
+			latestDeltaLink = null;
 		}
 
 		// Was exitHandlerTriggered flagged
