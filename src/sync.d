@@ -188,6 +188,13 @@ class SyncEngine {
 	// not "this online object is unwanted and may be reconciled destructively".
 	RedBlackTree!string noSyncProtectedItems = redBlackTree!string();
 
+	// Directory item IDs discarded by client-side filtering (skip_dir, skip_file,
+	// sync_list) during the initial /delta JSON assessment. Such a directory never
+	// reaches the database or skippedItems, so without this record a previously
+	// synced item moved online into it would only be seen as having a parent that
+	// is "not in the DB", and its stale local copy would never be reconciled.
+	RedBlackTree!string clientSideFilteredDirectoryItems = redBlackTree!string();
+
 	// Array consisting of 'item.driveId', 'item.id' and 'item.parentId' values to delete after all the online changes have been downloaded
 	string[3][] idsToDelete;
 	// Array of JSON items which are files or directories that are not 'root', skipped or to be deleted, that need to be processed
@@ -2883,6 +2890,12 @@ class SyncEngine {
 							}
 						}
 					}
+
+					// Remember directories excluded here, so that a previously synced item which
+					// was moved online into one of them can be identified when it is processed.
+					if (discardDeltaJSONItem && isItemFolder(onedriveJSONItem) && hasId(onedriveJSONItem)) {
+						clientSideFilteredDirectoryItems.insert(thisItemId);
+					}
 				}
 			}
 
@@ -3259,6 +3272,28 @@ class SyncEngine {
 					} else {
 						// Parent is not in the database, as we are not creating it
 						if (debugLogging) {addLogEntry("Reason: Parent ID is not in the DB .. ", ["debug"]);}
+					}
+
+					// A previously synced item that was moved online into a directory excluded by
+					// client-side filtering (for example a top-level 'skip_dir' entry) arrives here,
+					// because the excluded destination is never added to the database. Its local
+					// copy at the old path is now stale: if it were retained, the database would
+					// still bind that local path to the moved online item, and a later local
+					// deletion would delete the item inside the excluded directory online.
+					// Reconcile it the same way as a move outside 'sync_list' scope. Only act when
+					// the new parent is positively known to be excluded, never merely absent from
+					// the database, so that an unexpected /delta ordering cannot remove local data.
+					if (existingDBEntry && !generatedSimulatedDeltaResponse &&
+						((thisItemParentId in clientSideFilteredDirectoryItems) || (thisItemParentId in skippedItems)) &&
+						(existingDatabaseItem.syncStatus == "Y") &&
+						(existingDatabaseItem.parentId != thisItemParentId)) {
+						string oldLocalPath = computeItemPath(existingDatabaseItem.driveId, existingDatabaseItem.id);
+						if (!oldLocalPath.empty &&
+							!pathExcludedByDotfiles(oldLocalPath) &&
+							!pathIsProtectedByNoSync(oldLocalPath)) {
+							addLogEntry("Remote item moved into a path excluded by client-side filtering; removing previously synced local item: " ~ oldLocalPath, ["verbose"]);
+							idsToDelete ~= [existingDatabaseItem.driveId, existingDatabaseItem.id, existingDatabaseItem.parentId];
+						}
 					}
 
 					// Flag as unwanted
@@ -3906,6 +3941,9 @@ class SyncEngine {
 		}
 		if (!noSyncProtectedItems.empty) {
 			noSyncProtectedItems.clear();
+		}
+		if (!clientSideFilteredDirectoryItems.empty) {
+			clientSideFilteredDirectoryItems.clear();
 		}
 
 		// Do not commit an incremental checkpoint if a supplemental subtree transfer

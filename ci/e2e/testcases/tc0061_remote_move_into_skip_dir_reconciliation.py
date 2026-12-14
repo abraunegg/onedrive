@@ -26,10 +26,15 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
 
     SYNC_COMPLETE_PATTERN = "Sync with Microsoft OneDrive is complete"
 
-    def _build_skip_config_text(self, sync_dir: Path, skipped_relative: str) -> str:
+    def _build_skip_config_text(
+        self,
+        sync_dir: Path,
+        skipped_relative: str,
+        app_log_dir_name: str = "linux-skip-client-app-logs",
+    ) -> str:
         return self._build_config_text(
             sync_dir,
-            sync_dir.parent / "linux-skip-client-app-logs",
+            sync_dir.parent / app_log_dir_name,
             extra_config_lines=[
                 f'skip_dir = "{skipped_relative}"',
                 'skip_dir_strict_match = "true"',
@@ -121,11 +126,20 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
         linux_conf = case_work_dir / "conf-linux-skip-client"
         mutator_conf = case_work_dir / "conf-remote-mutator"
         verify_conf = case_work_dir / "conf-remote-truth-verify"
+        # A second skip_dir-configured stale client that reconciles through native
+        # /delta. The original Linux client reconciles with --single-directory,
+        # which always uses a generated /delta response whose presence sweep
+        # removes stale items regardless of how a move is classified. Native
+        # /delta is what --sync and --monitor use for a whole account, so this
+        # client is scoped with sync_list instead of --single-directory.
+        native_sync_root = case_work_dir / "linux-skip-native-delta-syncroot"
+        native_conf = case_work_dir / "conf-linux-skip-native-delta-client"
         mutator_app_log_dir = case_log_dir / "mutator-app-logs"
 
         reset_directory(linux_sync_root)
         reset_directory(mutator_sync_root)
         reset_directory(verify_sync_root)
+        reset_directory(native_sync_root)
 
         root_name = f"ZZ_E2E_TC0061_{context.run_id}_{os.getpid()}"
         dcim_relative = f"{root_name}/Pictures/DCIM"
@@ -146,6 +160,21 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             f"{dcim_relative}/keep-synced.txt": "TC0061 file intentionally retained in DCIM\n",
         }
         source_files = {**moved_source_files, **retained_source_files}
+
+        # Directory move scenario: a whole previously synced directory is moved
+        # online directly into the skip_dir path itself, not into a new child of
+        # it. The skip_dir directory is discarded by client-side filtering before
+        # it reaches the database, so the moved directory is then only seen as an
+        # item whose new parent is not in the database. Its stale local copy must
+        # still be removed without downloading the skipped destination.
+        album_source_relative = f"{root_name}/Pictures/MovedAlbum"
+        album_destination_relative = f"{archive_relative}/MovedAlbum"
+        album_files = {
+            "album-photo-001.txt": "TC0061 album photo 001\n",
+            "nested/album-photo-002.txt": "TC0061 album nested photo 002\n",
+        }
+        album_source_files = {f"{album_source_relative}/{name}": content for name, content in album_files.items()}
+        album_destination_files = {f"{album_destination_relative}/{name}": content for name, content in album_files.items()}
         moved_files = {
             path.replace(dcim_relative, archive_2025_relative, 1): content
             for path, content in moved_source_files.items()
@@ -190,8 +219,15 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             verify_conf,
             self._build_unfiltered_config_text(verify_sync_root),
         )
+        context.prepare_minimal_config_dir(
+            native_conf,
+            self._build_skip_config_text(native_sync_root, skipped_relative, "linux-skip-native-delta-app-logs"),
+        )
+        write_text_file(native_conf / "sync_list", f"/{root_name}\n")
 
         for relative_path, content in source_files.items():
+            write_text_file(linux_sync_root / relative_path, content)
+        for relative_path, content in album_source_files.items():
             write_text_file(linux_sync_root / relative_path, content)
         generated_xlsx = create_random_xlsx_pair(
             xlsx_source_path,
@@ -218,7 +254,9 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             "mutator_download": (case_log_dir / "phase2_mutator_download_stdout.log", case_log_dir / "phase2_mutator_download_stderr.log"),
             "mutator_prepare_archive": (case_log_dir / "phase2b_mutator_prepare_archive_stdout.log", case_log_dir / "phase2b_mutator_prepare_archive_stderr.log"),
             "mutator_monitor": (case_log_dir / "phase3_mutator_monitor_stdout.log", case_log_dir / "phase3_mutator_monitor_stderr.log"),
+            "native_baseline": (case_log_dir / "phase2c_native_delta_baseline_stdout.log", case_log_dir / "phase2c_native_delta_baseline_stderr.log"),
             "reconcile": (case_log_dir / "phase4_linux_skip_reconcile_stdout.log", case_log_dir / "phase4_linux_skip_reconcile_stderr.log"),
+            "native_reconcile": (case_log_dir / "phase4b_native_delta_reconcile_stdout.log", case_log_dir / "phase4b_native_delta_reconcile_stderr.log"),
             "verify": (case_log_dir / "phase5_remote_truth_verify_stdout.log", case_log_dir / "phase5_remote_truth_verify_stderr.log"),
         }
 
@@ -232,6 +270,7 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             str(verify_manifest_file),
             str(metadata_file),
             str(mutator_app_log_dir),
+            str(case_work_dir / "linux-skip-native-delta-app-logs"),
         ]
 
         details: dict[str, object] = {
@@ -272,6 +311,12 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             "linux_items_db": str(linux_conf / "items.sqlite3"),
             "mutator_items_db": str(mutator_conf / "items.sqlite3"),
             "mutator_websocket_disabled": True,
+            "album_source_relative": album_source_relative,
+            "album_destination_relative": album_destination_relative,
+            "album_source_files": sorted(album_source_files),
+            "album_destination_files": sorted(album_destination_files),
+            "native_sync_root": str(native_sync_root),
+            "native_conf": str(native_conf),
         }
 
         # Phase 1: seed the remote source path using the same skip_dir-configured
@@ -453,6 +498,38 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             self._write_metadata(metadata_file, details)
             return self.fail_result(self.case_id, self.name, f"Mutator archive directory preparation failed with status {mutator_prepare_archive_result.returncode}", artifacts, details)
 
+        # Phase 2c: establish the native /delta stale client baseline. This is
+        # the only phase where this client uses --resync, as a newly created
+        # sync_list requires it. It must track the album directory before the
+        # remote move occurs.
+        native_baseline_command = [
+            context.onedrive_bin,
+            "--display-running-config",
+            "--sync",
+            "--verbose",
+            "--resync",
+            "--resync-auth",
+            "--confdir",
+            str(native_conf),
+        ]
+        native_baseline_result = self._run_phase(
+            context=context,
+            command=native_baseline_command,
+            stdout_file=phase_files["native_baseline"][0],
+            stderr_file=phase_files["native_baseline"][1],
+            details=details,
+            detail_key="phase2c_native_delta_baseline",
+        )
+        if native_baseline_result.returncode != 0:
+            self._write_metadata(metadata_file, details)
+            return self.fail_result(self.case_id, self.name, f"Native /delta client baseline failed with status {native_baseline_result.returncode}", artifacts, details)
+        details["native_items_db_exists_after_baseline"] = (native_conf / "items.sqlite3").is_file()
+        for album_relative, expected_content in album_source_files.items():
+            album_path = native_sync_root / album_relative
+            if not album_path.is_file() or album_path.read_text(encoding="utf-8", errors="replace") != expected_content:
+                self._write_metadata(metadata_file, details)
+                return self.fail_result(self.case_id, self.name, f"Native /delta client baseline is missing album file before move: {album_relative}", artifacts, details)
+
         for moved_relative in moved_files:
             if (mutator_sync_root / moved_relative).exists():
                 self._write_metadata(metadata_file, details)
@@ -615,6 +692,28 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
                 )
                 mutator_post_move_log_segment += image_move_segment
 
+            album_move_processed = False
+            if all(move_results.get(relative, False) for relative in sorted(moved_source_files)) and xlsx_move_processed and pdf_move_processed and image_move_processed:
+                context.log(
+                    f"Test Case {self.case_id}: mutator monitor moving local directory: "
+                    f"{album_source_relative} -> {album_destination_relative}"
+                )
+                current_log_offset = len(self._read_stdout(phase_files["mutator_monitor"][0]))
+                (mutator_sync_root / album_source_relative).rename(mutator_sync_root / album_destination_relative)
+                album_required_patterns = [
+                    f"[M] Local item moved: ./{album_source_relative} -> ./{album_destination_relative}",
+                    f"Moving ./{album_source_relative} to ./{album_destination_relative}",
+                ]
+                required_move_patterns.extend(album_required_patterns)
+                album_move_processed, album_move_segment = self._wait_for_stdout_growth_patterns(
+                    phase_files["mutator_monitor"][0],
+                    start_offset=current_log_offset,
+                    required_patterns=album_required_patterns,
+                    timeout_seconds=180,
+                )
+                mutator_post_move_log_segment += album_move_segment
+
+            details["mutator_album_move_processed"] = album_move_processed
             details["mutator_source_files_exist_after_local_move"] = {
                 relative: (mutator_sync_root / relative).exists() for relative in source_files
             }
@@ -653,6 +752,7 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
                 and xlsx_move_processed
                 and pdf_move_processed
                 and image_move_processed
+                and album_move_processed
                 and not details["mutator_xlsx_destination_validation_error"]
                 and not details["mutator_pdf_destination_validation_error"]
                 and not details["mutator_image_destination_validation_error"]
@@ -702,6 +802,26 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             stderr_file=phase_files["reconcile"][1],
             details=details,
             detail_key="phase4_linux_skip_reconcile",
+        )
+
+        # Phase 4b: reconcile the native /delta stale client from its phase 2c
+        # database state. No --resync and no --single-directory, so the remote
+        # moves arrive as native /delta changes.
+        native_reconcile_command = [
+            context.onedrive_bin,
+            "--display-running-config",
+            "--sync",
+            "--verbose",
+            "--confdir",
+            str(native_conf),
+        ]
+        native_reconcile_result = self._run_phase(
+            context=context,
+            command=native_reconcile_command,
+            stdout_file=phase_files["native_reconcile"][0],
+            stderr_file=phase_files["native_reconcile"][1],
+            details=details,
+            detail_key="phase4b_native_delta_reconcile",
         )
 
         # Phase 5: unfiltered verification only. This phase intentionally does not
@@ -876,6 +996,42 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
                 failures.append(f"Remote truth is missing moved skipped destination: {moved_relative}")
             elif verify_moved_path.read_text(encoding="utf-8", errors="replace") != expected_content:
                 failures.append(f"Remote truth content mismatch for moved skipped destination: {moved_relative}")
+
+        # Directory moved directly into the skip_dir path.
+        native_reconcile_combined = (
+            phase_files["native_reconcile"][0].read_text(encoding="utf-8", errors="replace")
+            + "\n"
+            + phase_files["native_reconcile"][1].read_text(encoding="utf-8", errors="replace")
+        )
+        details["native_album_source_exists_after_reconcile"] = (native_sync_root / album_source_relative).exists()
+        details["native_archive_dir_files_after_reconcile"] = self._list_files_under(native_sync_root / archive_relative)
+        details["linux_album_source_exists_after_reconcile"] = (linux_sync_root / album_source_relative).exists()
+        details["native_reconcile_remote_side_effects"] = [
+            marker
+            for marker in ("Deleting item from Microsoft OneDrive:", "Uploading new file:", "Uploading modified file:")
+            if marker in native_reconcile_combined
+        ]
+        self._write_metadata(metadata_file, details)
+
+        if native_reconcile_result.returncode != 0:
+            failures.append(f"Native /delta skip_dir reconciliation failed with status {native_reconcile_result.returncode}")
+        if details["native_album_source_exists_after_reconcile"]:
+            failures.append(f"Native /delta skip client still contains stale directory after remote move into skip_dir: {album_source_relative}")
+        if details["linux_album_source_exists_after_reconcile"]:
+            failures.append(f"Linux skip client still contains stale directory after remote move into skip_dir: {album_source_relative}")
+        if details["native_archive_dir_files_after_reconcile"]:
+            failures.append(f"Native /delta skip client contains files under skipped archive directory: {details['native_archive_dir_files_after_reconcile']}")
+        if details["native_reconcile_remote_side_effects"]:
+            failures.append(f"Native /delta skip client reconcile changed online data: {details['native_reconcile_remote_side_effects']}")
+        for album_relative in album_source_files:
+            if (verify_sync_root / album_relative).exists():
+                failures.append(f"Remote truth still contains old moved album file after move: {album_relative}")
+        for album_relative, expected_content in album_destination_files.items():
+            verify_album_path = verify_sync_root / album_relative
+            if not verify_album_path.is_file():
+                failures.append(f"Remote truth is missing moved album file in skipped destination: {album_relative}")
+            elif verify_album_path.read_text(encoding="utf-8", errors="replace") != expected_content:
+                failures.append(f"Remote truth content mismatch for moved album file: {album_relative}")
 
         if details["linux_archive_dir_files_after_reconcile"]:
             failures.append(f"Linux skip client contains files under skipped archive directory: {details['linux_archive_dir_files_after_reconcile']}")
