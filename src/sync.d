@@ -9629,7 +9629,7 @@ class SyncEngine {
 				// Create the upload session using the latest online data 'currentOnlineData' etag
 				try {
 					// create the session
-					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), currentOnlineItemData.eTag, threadUploadSessionFilePath);
+					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), currentOnlineItemData.eTag, threadUploadSessionFilePath, targetItemId);
 				} catch (OneDriveException exception) {
 					bool preconditionRecoveryHandled = false;
 
@@ -9658,7 +9658,7 @@ class SyncEngine {
 								if (remoteContentUnchanged) {
 									if (debugLogging) {addLogEntry("Microsoft Graph returned HTTP 412 during modified upload-session creation, but the refreshed remote content identity is unchanged; retrying once: " ~ localFilePath, ["debug"]);}
 									try {
-										uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), refreshedOnlineJSONData["eTag"].str, threadUploadSessionFilePath);
+										uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), refreshedOnlineJSONData["eTag"].str, threadUploadSessionFilePath, targetItemId);
 									} catch (OneDriveException retryException) {
 										displayOneDriveErrorMessage(retryException.msg, thisFunctionName);
 									} catch (FileException retryException) {
@@ -12722,7 +12722,7 @@ class SyncEngine {
 	}
 
 	// Create the OneDrive Upload Session
-	JSONValue createSessionForFileUpload(OneDriveApi activeOneDriveApiInstance, string fileToUpload, string parentDriveId, string parentId, string filename, string eTag, string threadUploadSessionFilePath) {
+	JSONValue createSessionForFileUpload(OneDriveApi activeOneDriveApiInstance, string fileToUpload, string parentDriveId, string parentId, string filename, string eTag, string threadUploadSessionFilePath, string targetItemId = null) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -12771,7 +12771,7 @@ class SyncEngine {
 			];
 
 		// Try to create the upload session for this file
-		uploadSession = activeOneDriveApiInstance.createUploadSession(parentDriveId, parentId, filename, eTag, fileSystemInfo);
+		uploadSession = activeOneDriveApiInstance.createUploadSession(parentDriveId, parentId, filename, eTag, fileSystemInfo, targetItemId);
 
 		if (uploadSession.type() == JSONType.object) {
 			// a valid session object was created
@@ -12785,6 +12785,7 @@ class SyncEngine {
 				uploadSession["sourceFileInode"] = to!string(sourceIdentity.inode);
 				uploadSession["targetDriveId"] = parentDriveId;
 				uploadSession["targetParentId"] = parentId;
+				if (!targetItemId.empty) uploadSession["targetItemId"] = targetItemId;
 
 				// Save the complete session state before any fragment upload begins
 				saveSessionFile(threadUploadSessionFilePath, uploadSession);
@@ -13115,7 +13116,8 @@ class SyncEngine {
 						uploadSessionData["targetParentId"].str,
 						baseName(uploadSessionData["localPath"].str),
 						null,
-						threadUploadSessionFilePath
+						threadUploadSessionFilePath,
+						("targetItemId" in uploadSessionData) ? uploadSessionData["targetItemId"].str : null
 					);
 
 					// The expired session can no longer be used. Adopt the replacement session as the
@@ -13141,7 +13143,8 @@ class SyncEngine {
 						uploadSessionData["targetParentId"].str,
 						baseName(uploadSessionData["localPath"].str),
 						null,
-						threadUploadSessionFilePath
+						threadUploadSessionFilePath,
+						("targetItemId" in uploadSessionData) ? uploadSessionData["targetItemId"].str : null
 					);
 
 					// Do not retry the failed fragment against a fresh session using the old session's
@@ -18020,6 +18023,20 @@ class SyncEngine {
 		if (!("targetDriveId" in sessionFileData) || (sessionFileData["targetDriveId"].type() != JSONType.string) || sessionFileData["targetDriveId"].str.empty ||
 			!("targetParentId" in sessionFileData) || (sessionFileData["targetParentId"].type() != JSONType.string) || sessionFileData["targetParentId"].str.empty) {
 			if (debugLogging) {addLogEntry("SESSION-RESUME: Missing or invalid targetDriveId/targetParentId data in: " ~ sessionFilePath, ["debug"]);}
+
+			// Display function processing time if configured to do so
+			if (appConfig.getValueBool("display_processing_time") && debugLogging) {
+				displayFunctionProcessingTime(thisFunctionName, functionStartTime, Clock.currTime(), logKey);
+			}
+
+			// return session file is invalid
+			return false;
+		}
+
+		// Existing-item targeting is optional for new uploads and older session files.
+		if (("targetItemId" in sessionFileData) &&
+			((sessionFileData["targetItemId"].type() != JSONType.string) || sessionFileData["targetItemId"].str.empty)) {
+			if (debugLogging) {addLogEntry("SESSION-RESUME: Invalid targetItemId data in: " ~ sessionFilePath, ["debug"]);}
 
 			// Display function processing time if configured to do so
 			if (appConfig.getValueBool("display_processing_time") && debugLogging) {
