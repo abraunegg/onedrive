@@ -163,7 +163,7 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
             'bypass_data_preservation = "false"\n')
         context.validate_generated_config_dir(conf)
 
-    def phase(label: str, conf: Path, *, fresh: bool = False, download: bool = False, debug: bool = False):
+    def phase(label: str, conf: Path, *, fresh: bool = False, download: bool = False, debug: bool = False, timeout: float = 1200):
         command = [context.onedrive_bin, "--display-running-config", "--sync", "--verbose"]
         if debug:
             command.append("--verbose")
@@ -175,12 +175,12 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
         context.log(f"Executing Test Case {case_id} {scenario_id} {label}: {command_to_string(command)}")
         try:
             result = subprocess.run(command, cwd=context.repo_root, capture_output=True,
-                                    text=True, encoding="utf-8", errors="replace", timeout=1200)
+                                    text=True, encoding="utf-8", errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             def decoded(value):
                 return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
             result = subprocess.CompletedProcess(command, 124, decoded(exc.stdout),
-                                                 decoded(exc.stderr) + "\nPhase timed out after 1200 seconds")
+                                                 decoded(exc.stderr) + f"\nPhase timed out after {timeout:g} seconds")
         for suffix, data in (("stdout", result.stdout), ("stderr", result.stderr)):
             path = logs / f"{label}_{suffix}.log"
             write_text_file(path, data)
@@ -200,11 +200,11 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
         if manifest != expected_manifest:
             raise ValueError(f"{label} unexpected manifest (including possible safeBackup): {manifest!r}")
 
-    def verify(label: str, revision: str, expected: dict[str, object]):
+    def verify(label: str, revision: str, expected: dict[str, object], *, timeout: float = 1200):
         verify_root = work / (label + "-root")
         conf = work / (label + "-conf")
         configure(conf, verify_root)
-        phase(label, conf, fresh=True, download=True)
+        phase(label, conf, fresh=True, download=True, timeout=timeout)
         manifest_check(verify_root, label)
         observed = _describe(verify_root / relative, kind, revision)
         record = _tracked(conf, filename)
@@ -213,6 +213,47 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
         if observed["logical_sha256"] != expected["logical_sha256"]:
             raise ValueError(f"{label} remote logical payload differs from expected revision")
         return observed, record
+
+    def assert_metadata_only(label, output, before):
+        if any(marker in output for marker in ("Uploading modified file:", "Uploading new file:",
+                "Downloading file:", "correcting online timestamp", "safeBackup", SESSION_MARKER,
+                "Deleting ", "Moving ", "Renaming ")):
+            raise ValueError(f"{label} performed unexpected transfer or filesystem operation")
+        if snapshot_tree(local_root) != before or list(main_conf.glob("session_upload*")):
+            raise ValueError(f"{label} changed local payload or left upload-session state")
+
+    def converge_metadata(label, revision, expected, subject, remote_file, remote_db, *, before=None, deadline=None):
+        # Only an eTag mismatch with identical content, timestamp and identity
+        # is eligible for reconciliation. Never retry a content operation.
+        if deadline is None:
+            deadline = time.monotonic() + 90
+        local_file = _describe(local, kind, revision)
+        if before is None:
+            before = snapshot_tree(local_root)
+        def remaining():
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise ValueError(f"{label} metadata convergence timed out")
+            return budget
+        identity = _identity(subject)
+        for attempt in range(4):
+            remaining()
+            if _identity(subject) != identity or _identity(remote_db) != identity:
+                raise ValueError(f"{label} changed DriveItem identity")
+            if any(local_file[key] != remote_file[key] for key in ("size", "sha256", "mtime", "logical_sha256")):
+                raise ValueError(f"{label} canonical local and online payload/timestamp differ")
+            if subject == remote_db:
+                return subject, remote_file, remote_db
+            if attempt == 3:
+                break
+            time.sleep(min(5, remaining()))
+            step = f"{label}_reconcile_{attempt + 1}"
+            result = phase(step, main_conf, timeout=remaining())
+            assert_metadata_only(step, result, before)
+            subject = _tracked(main_conf, filename)
+            remote_file, remote_db = verify(step + "_verify", revision, expected, timeout=remaining())
+            remaining()
+        raise ValueError(f"{label} eTag did not converge after three reconciliation attempts")
 
     try:
         configure(main_conf, local_root, forced)
@@ -241,8 +282,10 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
         baseline_db = _tracked(main_conf, filename)
         details["baseline_db"] = baseline_db
         online_baseline, remote_baseline_db = verify("verify_baseline", REVISION_0, original)
-        if _identity(baseline_db) != _identity(remote_baseline_db) or baseline_db["eTag"] != remote_baseline_db["eTag"]:
-            raise ValueError("Pre-mutation online item identity/eTag is not settled; not a valid local-only replacement baseline")
+        if baseline_db != remote_baseline_db:
+            baseline_db, online_baseline, remote_baseline_db = converge_metadata(
+                "baseline", REVISION_0, original, baseline_db, online_baseline, remote_baseline_db)
+            details["baseline_db"] = baseline_db
         if baseline["sha256"] != online_baseline["sha256"]:
             raise ValueError("Pre-mutation canonical local and online bytes differ")
         if session_expected and abs(online_baseline["mtime"] - seed_time) > 2:
@@ -342,16 +385,30 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
             raise ValueError("Local and independently verified canonical online bytes did not converge")
         subject_db = _tracked(main_conf, filename)
         details["final_subject_db"] = subject_db
-        if _identity(subject_db) != _identity(final_db) or subject_db["eTag"] != final_db["eTag"]:
-            raise ValueError("Final tracked item identity/eTag does not match independent remote verification")
+        if subject_db != final_db:
+            subject_db, final, final_db = converge_metadata(
+                "final", revision, intended, subject_db, final, final_db)
+            details["final_subject_db"] = subject_db
+            if not mtime_only and final_db["eTag"] == baseline_db["eTag"]:
+                raise ValueError("Content replacement did not advance online eTag")
         before_noop = snapshot_tree(local_root)
         noop_output = phase("noop", main_conf)
         if any(marker in noop_output for marker in ("Uploading modified file:", "Uploading new file:", "Downloading file:", "correcting online timestamp", "safeBackup")):
             raise ValueError("Unchanged sync performed unexpected transfer or timestamp correction")
         if snapshot_tree(local_root) != before_noop:
             raise ValueError("Unchanged sync modified the local payload tree")
-        if _tracked(main_conf, filename) != subject_db:
-            raise ValueError("Unchanged sync altered tracked item identity/eTag/status")
+        noop_db = _tracked(main_conf, filename)
+        if _identity(noop_db) != _identity(subject_db):
+            raise ValueError("Unchanged sync altered tracked item identity")
+        if noop_db != subject_db:
+            assert_metadata_only("noop", noop_output, before_noop)
+            deadline = time.monotonic() + 90
+            remote_noop, remote_noop_db = verify("verify_noop", revision, intended, timeout=90)
+            noop_db, _, _ = converge_metadata(
+                "noop", revision, intended, noop_db, remote_noop, remote_noop_db, before=before_noop, deadline=deadline)
+            details["noop_subject_db"] = noop_db
+            if not mtime_only and noop_db["eTag"] == baseline_db["eTag"]:
+                raise ValueError("Content replacement did not advance online eTag")
         details["convergence"] = True
         return True, f"{scenario_id} passed", details
     except SCENARIO_ERRORS as exc:
