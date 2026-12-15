@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import time
 import zipfile
 from xml.etree.ElementTree import ParseError
@@ -18,45 +19,73 @@ from pathlib import Path
 
 from framework.context import E2EContext
 from framework.document_fixture import (
-    MARKUP_TYPES, SMALL, LARGE, MULTI, REVISION_0, REVISION_1,
+    DOCUMENT_TYPES, MARKUP_TYPES, SMALL, LARGE, MULTI, REVISION_0, REVISION_1,
     create_document, logical_fingerprint, mutate_document, sha256,
 )
 from framework.manifest import build_typed_manifest, snapshot_tree
-from framework.utils import command_to_string, reset_directory, run_command, write_text_file
+from framework.utils import command_to_string, reset_directory, write_text_file
 
 MIB = 1024 * 1024
-EXTRA_TYPES = ("txt", "html", "htm", "aspx", "docx")
 SESSION_MARKER = "Upload session URL expires at (UTC):"
 ADOPT_MARKER = "Adopted replacement upload session after 404; restarting from offset: 0"
 SCENARIO_ERRORS = (ValueError, OSError, sqlite3.Error, RuntimeError, zipfile.BadZipFile, ParseError, KeyError)
 
 
+def replacement_guid_continuity(output: str) -> bool:
+    """Validate each observed adoption against subsequent fragment PUTs.
+
+    Repeated PUTs on the same session are valid; a new GUID must follow an
+    adoption, not merely appear at a fixed index in the request list.
+    """
+    current = None
+    awaiting_replacement = False
+    adopted = False
+    for line in output.splitlines():
+        if ADOPT_MARKER in line:
+            if current is None or awaiting_replacement:
+                return False
+            awaiting_replacement = True
+            continue
+        if "HTTP put request to URL:" not in line:
+            continue
+        match = re.search(r"uploadSession\?guid='([^']+)'", line)
+        if not match:
+            continue
+        guid = match.group(1)
+        if awaiting_replacement:
+            if guid == current:
+                return False
+            adopted = True
+            awaiting_replacement = False
+        elif current is not None and guid != current:
+            return False
+        current = guid
+    return adopted and not awaiting_replacement
+
+
 def replacement_scenarios():
-    # Existing OR-0001..0004 retain their PDF/XLSX/image tests. Exercise the
-    # original failure (newer mtime) in both forced and automatic sessions.
-    for kind in EXTRA_TYPES:
+    # Retain the legacy controls and apply the same six replacement modes to
+    # each genuine fixture type, including older local timestamps.
+    for kind in DOCUMENT_TYPES:
         for mode, size, forced, older in (
             ("S", SMALL, False, False),
+            ("SO", SMALL, False, True),
             ("F", SMALL, True, False),
+            ("FO", SMALL, True, True),
             ("L", LARGE, False, False),
             ("O", LARGE, False, True),
         ):
             yield f"OR-{kind.upper()}-{mode}", kind, size, forced, older
-    # Content-changing small forced-session replacement was not exercised by
-    # TC0037's mtime-only tests for the existing document types.
-    for kind in ("pdf", "xlsx"):
-        yield f"OR-{kind.upper()}-F", kind, SMALL, True, False
 
 
 def mtime_scenarios():
-    for kind in EXTRA_TYPES:
+    for kind in DOCUMENT_TYPES:
         for mode, size, forced in (("S", SMALL, False), ("F", SMALL, True), ("L", LARGE, False)):
             yield f"MT-{kind.upper()}-{mode}", kind, size, forced
 
 
 def multifragment_scenarios():
-    # Existing RT-0004/P/I exercise Office XLSX, PDF and PNG recovery.
-    for kind in ("txt", "html", "htm", "aspx", "docx"):
+    for kind in DOCUMENT_TYPES:
         yield f"RT-0004-{kind.upper()}", kind
 
 
@@ -144,7 +173,14 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
             command.extend(["--resync", "--resync-auth"])
         command.extend(["--single-directory", root, "--confdir", str(conf)])
         context.log(f"Executing Test Case {case_id} {scenario_id} {label}: {command_to_string(command)}")
-        result = run_command(command, cwd=context.repo_root)
+        try:
+            result = subprocess.run(command, cwd=context.repo_root, capture_output=True,
+                                    text=True, encoding="utf-8", errors="replace", timeout=1200)
+        except subprocess.TimeoutExpired as exc:
+            def decoded(value):
+                return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
+            result = subprocess.CompletedProcess(command, 124, decoded(exc.stdout),
+                                                 decoded(exc.stderr) + "\nPhase timed out after 1200 seconds")
         for suffix, data in (("stdout", result.stdout), ("stderr", result.stderr)):
             path = logs / f"{label}_{suffix}.log"
             write_text_file(path, data)
@@ -262,8 +298,7 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
             guids = re.findall(r"uploadSession\?guid='([^']+)'", "\n".join(
                 line for line in output.splitlines() if "HTTP put request to URL:" in line))
             details["replacement_guid_count"] = len(guids)
-            details["replacement_guid_continuity"] = (len(guids) >= 4 and guids[0] != guids[1]
-                                                       and all(guid == guids[1] for guid in guids[1:]))
+            details["replacement_guid_continuity"] = replacement_guid_continuity(output)
             if context.e2e_target == "sharepoint" or guids:
                 if not details["replacement_guid_continuity"]:
                     raise ValueError("Observed session 404 did not recover using a consistent replacement GUID")
@@ -290,7 +325,10 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
             raise ValueError("Replacement changed online DriveItem identity")
         if not mtime_only and final_db["eTag"] == baseline_db["eTag"]:
             raise ValueError("Content replacement did not advance online eTag")
-        if session_expected and abs(final["mtime"] - requested_mtime) > 2:
+        timestamp_deferred = (context.e2e_target == "sharepoint" and session_expected
+                              and not mtime_only and kind not in ("txt", "csv"))
+        details["modified_session_timestamp_deferred"] = timestamp_deferred
+        if session_expected and not timestamp_deferred and abs(final["mtime"] - requested_mtime) > 2:
             raise ValueError("Session-upload timestamp was not preserved")
         if mtime_only and not session_expected:
             # Match established TC0037 simple-upload behaviour: the timestamp
@@ -298,6 +336,8 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
             if final["mtime"] <= online_baseline["mtime"] or "correcting online timestamp" not in output:
                 raise ValueError("Simple-upload timestamp-only correction did not advance online timestamp")
         details["replacement_bytes_changed_by_service"] = final["sha256"] != intended["sha256"]
+        if settled["mtime"] != final["mtime"]:
+            raise ValueError("Local and independently verified online timestamps did not converge")
         if settled["logical_sha256"] != intended["logical_sha256"] or settled["sha256"] != final["sha256"]:
             raise ValueError("Local and independently verified canonical online bytes did not converge")
         subject_db = _tracked(main_conf, filename)

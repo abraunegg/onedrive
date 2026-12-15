@@ -18,10 +18,13 @@ from framework.docx import DOCUMENT_MEMBER, validate_docx, _rewrite_docx_member
 from framework.pdf import create_random_pdf, mutate_pdf_revision, validate_pdf
 from framework.xlsx import create_random_xlsx, mutate_xlsx_revision, validate_xlsx
 
+from framework.image import (create_random_png, create_random_jpeg, validate_png,
+                             validate_jpeg, mutate_png_revision, mutate_jpeg_revision)
+
 REVISION_0 = "E2E-DOCUMENT-REVISION-0000"
 REVISION_1 = "E2E-DOCUMENT-REVISION-0001"
 MARKUP_TYPES = {"html", "htm", "aspx"}
-DOCUMENT_TYPES = ("txt", "html", "htm", "aspx", "docx", "pdf", "xlsx")
+DOCUMENT_TYPES = ("txt", "html", "htm", "aspx", "docx", "pdf", "xlsx", "png", "jpeg")
 SMALL = 1024
 LARGE = 6 * 1024 * 1024
 MULTI = 22 * 1024 * 1024
@@ -46,6 +49,11 @@ def _payload(seed: str, target: int) -> list[str]:
 
 def create_document(path: Path, kind: str, seed: str, target: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if kind in ("png", "jpeg"):
+        side = (256 if target == SMALL else 1450 if target == LARGE else 2800) if kind == "png" else (256 if target == SMALL else 2500 if target == LARGE else 4900)
+        generator = create_random_png if kind == "png" else create_random_jpeg
+        generator(path, seed, revision=REVISION_0, width=side, height=side)
+        return
     if kind == "pdf":
         side = 256 if target == SMALL else 2600 if target == LARGE else 4900
         create_random_pdf(path, seed, revision=REVISION_0, image_width=side, image_height=side)
@@ -137,6 +145,12 @@ def logical_fingerprint(path: Path, kind: str, revision: str) -> str:
     property/ZIP changes are tolerated, but all visible paragraph text must match.
     Existing PDF/XLSX validators retain their established logical contract.
     """
+    if kind in ("png", "jpeg"):
+        validator = validate_png if kind == "png" else validate_jpeg
+        error = validator(path, revision)
+        if error:
+            raise ValueError(error)
+        return sha256(path)
     if kind == "pdf":
         error = validate_pdf(path, revision)
         if error:
@@ -182,7 +196,11 @@ def logical_fingerprint(path: Path, kind: str, revision: str) -> str:
 
 def mutate_document(path: Path, kind: str) -> None:
     """Modify the actual Microsoft-settled file, retaining enrichment metadata."""
-    if kind == "pdf":
+    if kind == "png":
+        mutate_png_revision(path, REVISION_0, REVISION_1)
+    elif kind == "jpeg":
+        mutate_jpeg_revision(path, REVISION_0, REVISION_1)
+    elif kind == "pdf":
         mutate_pdf_revision(path, REVISION_0, REVISION_1)
     elif kind == "xlsx":
         mutate_xlsx_revision(path, REVISION_0, REVISION_1)

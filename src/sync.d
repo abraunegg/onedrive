@@ -12721,6 +12721,14 @@ class SyncEngine {
 		return uploadFailed;
 	}
 
+	// SharePoint document replacements can fail when the session carries a client timestamp.
+	// Keep the timestamp for new files, other account types and TXT/CSV replacements.
+	private bool includeFileSystemInfoInUploadSession(string filename, string targetItemId) {
+		if ((appConfig.accountType != "documentLibrary") || targetItemId.empty) return true;
+		string fileExtension = toLower(extension(filename));
+		return (fileExtension == ".txt") || (fileExtension == ".csv");
+	}
+
 	// Create the OneDrive Upload Session
 	JSONValue createSessionForFileUpload(OneDriveApi activeOneDriveApiInstance, string fileToUpload, string parentDriveId, string parentId, string filename, string eTag, string threadUploadSessionFilePath, string targetItemId = null) {
 		// Function Start Time
@@ -12760,18 +12768,20 @@ class SyncEngine {
 		}
 		localFileLastModifiedTime.fracSecs = Duration.zero;
 
-		// Construct the fileSystemInfo JSON component needed to create the Upload Session
-		JSONValue fileSystemInfo = [
-				"item": JSONValue([
-					"@microsoft.graph.conflictBehavior": JSONValue("replace"),
-					"fileSystemInfo": JSONValue([
-						"lastModifiedDateTime": localFileLastModifiedTime.toISOExtString()
-					])
-				])
-			];
+		// Construct the upload session request, including the timestamp only when appropriate.
+		JSONValue sessionRequest = [
+			"item": JSONValue([
+				"@microsoft.graph.conflictBehavior": JSONValue("replace")
+			])
+		];
+		if (includeFileSystemInfoInUploadSession(filename, targetItemId)) {
+			sessionRequest["item"]["fileSystemInfo"] = JSONValue([
+				"lastModifiedDateTime": localFileLastModifiedTime.toISOExtString()
+			]);
+		}
 
 		// Try to create the upload session for this file
-		uploadSession = activeOneDriveApiInstance.createUploadSession(parentDriveId, parentId, filename, eTag, fileSystemInfo, targetItemId);
+		uploadSession = activeOneDriveApiInstance.createUploadSession(parentDriveId, parentId, filename, eTag, sessionRequest, targetItemId);
 
 		if (uploadSession.type() == JSONType.object) {
 			// a valid session object was created
