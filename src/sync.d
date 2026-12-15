@@ -306,6 +306,8 @@ class SyncEngine {
 	long processedCount;
 	// Are we creating a simulated /delta response? This is critically important in terms of how we 'update' the database
 	bool generatedSimulatedDeltaResponse = false;
+	// An incremental subtree discovery must complete its downloads before committing the deltaLink.
+	private bool nativeSubtreeDiscoveryPerformed = false;
 	// Native Full Scan True Up (tokenless /delta) and generated /children reconciliation
 	// share a drive-scoped set of historical item IDs not yet retained by the current pass.
 	// Provisional absence is memory-only: do not downgrade database syncStatus before
@@ -1678,6 +1680,7 @@ class SyncEngine {
 		// Reset response-type flags
 		addLogEntry("Reset generatedSimulatedDeltaResponse as 'false'", ["debug"]);
 		generatedSimulatedDeltaResponse = false;
+		nativeSubtreeDiscoveryPerformed = false;
 		authoritativePresenceTrackingActive = false;
 		authoritativePresenceCandidates = null;
 		authoritativePresenceOrder = [];
@@ -1809,6 +1812,22 @@ class SyncEngine {
 					if (debugLogging) {addLogEntry("Using cached deltaLink", ["debug"]);}
 				}
 			}
+
+			// A native incremental delta may report a directory moving out of an
+			// excluded dot-directory without reporting its unchanged descendants.
+			// A tokenless scan already enumerates those descendants; generated delta
+			// already traverses /children. Neither needs this supplemental discovery.
+			bool discoverNativeSubtrees = !currentDeltaLink.empty && !uploadOnly &&
+				appConfig.getValueBool("skip_dotfiles") &&
+				!appConfig.getValueBool("mirror_local_state") &&
+				normaliseDisplaySyncStatusDriveId(driveIdToQuery) == appConfig.defaultDriveId;
+			struct NativeSubtreeCandidate {
+				string parentId;
+				string name;
+				bool newlyAdmitted;
+			}
+			NativeSubtreeCandidate[string] nativeSubtreeCandidates;
+			bool[string] nativeDeltaParentsWithChildren;
 
 			// Dynamic output for non-verbose and verbose run so that the user knows something is being retrieved from the OneDrive API
 			if (appConfig.verbosityCount == 0) {
@@ -1974,12 +1993,44 @@ class SyncEngine {
 					// total submitted count once enumeration has progressed.
 					size_t queuedJSONItemsBeforeProcessing = jsonItemsToProcess.length;
 
+					// Capture admission before the sync_list filter can create the DB record.
+					string discoveryCandidateId;
+					NativeSubtreeCandidate discoveryCandidate;
+					if (discoverNativeSubtrees && hasId(onedriveJSONItem) &&
+						hasParentReferenceDriveId(onedriveJSONItem) && hasParentReferenceId(onedriveJSONItem) &&
+						!isItemDeleted(onedriveJSONItem) &&
+						normaliseDisplaySyncStatusDriveId(onedriveJSONItem["parentReference"]["driveId"].str) == appConfig.defaultDriveId) {
+						string parentId = onedriveJSONItem["parentReference"]["id"].str;
+						nativeDeltaParentsWithChildren[parentId] = true;
+						if (hasName(onedriveJSONItem) && isPopulatedNativeDeltaFolder(onedriveJSONItem) &&
+							!isItemRoot(onedriveJSONItem) && !isItemRemote(onedriveJSONItem)) {
+							string folderId = onedriveJSONItem["id"].str;
+							Item trackedFolder;
+							bool alreadyTracked = itemDB.selectById(appConfig.defaultDriveId, folderId, trackedFolder);
+							// Also allow a replay of an already admitted directory event after
+							// an incomplete discovery. Ordinary known moves/renames are not candidates.
+							bool replayedAdmission = alreadyTracked && trackedFolder.type == ItemType.dir &&
+								trackedFolder.parentId == parentId && trackedFolder.name == onedriveJSONItem["name"].str &&
+								hasETag(onedriveJSONItem) && trackedFolder.eTag == onedriveJSONItem["eTag"].str;
+							if (!alreadyTracked || replayedAdmission) {
+								discoveryCandidateId = folderId;
+								discoveryCandidate = NativeSubtreeCandidate(parentId, onedriveJSONItem["name"].str, !alreadyTracked);
+							}
+						}
+					}
+
 					// Process the received OneDrive object item JSON for this JSON bundle
 					// This will determine its initial applicability and perform some initial processing on the JSON if required
 					processDeltaJSONItem(onedriveJSONItem, nrChanges, changeCount, responseBundleCount, singleDirectoryScope);
 
 					if (jsonItemsToProcess.length > queuedJSONItemsBeforeProcessing) {
 						nativeDeltaItemsSubmittedForProcessing += cast(long)(jsonItemsToProcess.length - queuedJSONItemsBeforeProcessing);
+						if (!discoveryCandidateId.empty) {
+							if (auto previous = discoveryCandidateId in nativeSubtreeCandidates) {
+								discoveryCandidate.newlyAdmitted = discoveryCandidate.newlyAdmitted || previous.newlyAdmitted;
+							}
+							nativeSubtreeCandidates[discoveryCandidateId] = discoveryCandidate;
+						}
 					}
 				}
 
@@ -2035,6 +2086,54 @@ class SyncEngine {
 			// ended. For normal small incremental responses (<500 applicable items)
 			// this preserves the existing enumerate-then-reconcile ordering exactly.
 			processJSONItemsInBoundedBatches(nativeDeltaBatchesProcessed, true);
+
+			// Wait until native delta has reconciled the parent identities and moves.
+			// The supplemental traversal is not a generated authoritative response and
+			// must not modify syncStatus or infer deletions from absent children.
+			if (!exitHandlerTriggered && nativeSubtreeCandidates.length > 0) {
+				bool[string] visitedFolders;
+				bool[string] submittedItems;
+				// Do not submit a second transfer for an item already queued by native delta.
+				foreach (pending; fileJSONItemsToDownload) {
+					if (hasId(pending) && hasParentReferenceDriveId(pending) &&
+						normaliseDisplaySyncStatusDriveId(pending["parentReference"]["driveId"].str) == appConfig.defaultDriveId) {
+						submittedItems[pending["id"].str] = true;
+					}
+				}
+				foreach (pending; idsToDelete) {
+					if (pending[0] == appConfig.defaultDriveId) submittedItems[pending[1]] = true;
+				}
+				OneDriveApi subtreeApi;
+				scope(exit) { if (subtreeApi !is null) subtreeApi.releaseCurlEngine(); }
+				foreach (folderId, candidate; nativeSubtreeCandidates) {
+					if (exitHandlerTriggered) break;
+					// An unchanged, known ancestor with children in this delta is not a
+					// discovery root. This avoids traversing the account's ancestor tree
+					// on ordinary incremental file changes.
+					if (!candidate.newlyAdmitted && (folderId in nativeDeltaParentsWithChildren) !is null) continue;
+					if ((folderId in submittedItems) !is null) continue;
+					Item folder;
+					if (!itemDB.selectById(appConfig.defaultDriveId, folderId, folder) || folder.type != ItemType.dir ||
+						folder.parentId != candidate.parentId || folder.name != candidate.name) continue;
+					string folderPath = computeItemPath(folder.driveId, folder.id);
+					if (pathExcludedByDotfiles(folderPath) || pathIsProtectedByNoSync(folderPath)) continue;
+					// A known directory absent locally may represent a legitimate local
+					// departure, not an incomplete discovery. Leave that to normal sync.
+					if (!candidate.newlyAdmitted && !dryRun && !exists(folderPath)) continue;
+					if (subtreeApi is null) {
+						subtreeApi = new OneDriveApi(appConfig);
+						subtreeApi.initialise();
+					}
+					if (!discoverNativeDeltaSubtree(subtreeApi, folderId, visitedFolders, submittedItems,
+						jsonItemsReceived, nativeDeltaItemsSubmittedForProcessing, nativeDeltaBatchesProcessed, responseBundleCount)) {
+						if (!exitHandlerTriggered) {
+							addLogEntry("ERROR: Incomplete native delta directory discovery; retaining the previous deltaLink", ["error", "notify"]);
+							forceExit();
+						}
+						break;
+					}
+				}
+			}
 
 			if ((appConfig.verbosityCount != 0) && verboseLogging && !exitHandlerTriggered) {addLogEntry("Finished processing /delta JSON response from the OneDrive API", ["verbose"]);}
 
@@ -2371,6 +2470,80 @@ class SyncEngine {
 			// Combine module name & running Function
 			displayFunctionProcessingTime(thisFunctionName, functionStartTime, Clock.currTime(), logKey);
 		}
+	}
+
+	// A missing childCount is not proof of an empty directory.
+	private bool isPopulatedNativeDeltaFolder(const ref JSONValue item) {
+		if (!isItemFolder(item)) return false;
+		return ("childCount" in item["folder"]) == null ||
+			item["folder"]["childCount"].type() != JSONType.integer || item["folder"]["childCount"].integer > 0;
+	}
+
+	// Discover unchanged descendants of an eligible directory returned by native
+	// incremental delta. Submit live children through normal native filtering and
+	// bounded reconciliation; do not switch to generated-delta presence semantics.
+	private bool discoverNativeDeltaSubtree(OneDriveApi apiInstance, string folderId,
+		ref bool[string] visitedFolders, ref bool[string] submittedItems,
+		ref long jsonItemsReceived, ref long itemsSubmittedForProcessing, ref long batchesProcessed, long responseBundleCount) {
+		if (exitHandlerTriggered) return false;
+		if ((folderId in visitedFolders) !is null) return true;
+		visitedFolders[folderId] = true;
+		Item folder;
+		if (!itemDB.selectById(appConfig.defaultDriveId, folderId, folder) || folder.type != ItemType.dir) return true;
+		string folderPath = computeItemPath(folder.driveId, folder.id);
+		if (pathExcludedByDotfiles(folderPath) || pathIsProtectedByNoSync(folderPath) ||
+			(folderId in skippedItems) || (folderId in noSyncProtectedItems)) return true;
+		if (!dryRun && (!exists(folderPath) || !isDir(folderPath))) {
+			// Do not race a pending local rename/delete in monitor mode.
+			if (capturePendingLocalChanges !is null) capturePendingLocalChanges("sync.native_subtree_discovery");
+			if (hasPendingLocalDeparture !is null && hasPendingLocalDeparture(folderPath)) return true;
+			if (!exists(folderPath) || !isDir(folderPath)) return false;
+		}
+
+		nativeSubtreeDiscoveryPerformed = true;
+		if (verboseLogging) {addLogEntry("Discovering descendants of newly eligible native delta directory: " ~ folderPath, ["verbose"]);}
+		string nextLink;
+		while (true) {
+			if (exitHandlerTriggered) return false;
+			JSONValue response;
+			try {
+				response = apiInstance.listChildren(folder.driveId, folder.id, nextLink);
+			} catch (OneDriveException exception) {
+				displayOneDriveErrorMessage(exception.msg, "discoverNativeDeltaSubtree");
+				return false;
+			}
+			if (!hasValidValueArray(response)) return false;
+			string[] childFolders;
+			foreach (child; response["value"].array) {
+				if (exitHandlerTriggered) return false;
+				if (!hasId(child) || !hasName(child) || !hasParentReferenceDriveId(child) || !hasParentReferenceId(child) ||
+					isItemDeleted(child) || isItemRoot(child) || child["parentReference"]["id"].str != folderId ||
+					normaliseDisplaySyncStatusDriveId(child["parentReference"]["driveId"].str) != folder.driveId) return false;
+				string childId = child["id"].str;
+				if ((childId in submittedItems) !is null) continue;
+				submittedItems[childId] = true;
+				jsonItemsReceived++;
+				size_t queuedBefore = jsonItemsToProcess.length;
+				processDeltaJSONItem(child, jsonItemsReceived, cast(int)jsonItemsReceived, responseBundleCount, singleDirectoryScope);
+				if (jsonItemsToProcess.length > queuedBefore) {
+					itemsSubmittedForProcessing += cast(long)(jsonItemsToProcess.length - queuedBefore);
+					if (isPopulatedNativeDeltaFolder(child) && !isItemRemote(child)) childFolders ~= childId;
+				}
+				processJSONItemsInBoundedBatches(batchesProcessed, false);
+			}
+			// Reconcile this level before following any child directory identities.
+			processJSONItemsInBoundedBatches(batchesProcessed, true);
+			if (exitHandlerTriggered) return false;
+			foreach (childFolderId; childFolders) {
+				if (!discoverNativeDeltaSubtree(apiInstance, childFolderId, visitedFolders, submittedItems,
+					jsonItemsReceived, itemsSubmittedForProcessing, batchesProcessed, responseBundleCount)) return false;
+			}
+			if (("@odata.nextLink" in response) == null) break;
+			if (response["@odata.nextLink"].type() != JSONType.string || response["@odata.nextLink"].str.empty ||
+				response["@odata.nextLink"].str == nextLink) return false;
+			nextLink = response["@odata.nextLink"].str;
+		}
+		return true;
 	}
 
 	// Submit one item from a generated /children enumeration into the same bounded
@@ -2875,6 +3048,9 @@ class SyncEngine {
 					if (generatedSimulatedDeltaResponse) {
 						retainGeneratedPresence(existingDatabaseItem);
 					}
+				} else if (appConfig.getValueBool("skip_dotfiles") &&
+					pathExcludedByDotfiles(computeItemPath(existingDatabaseItem.driveId, existingDatabaseItem.id))) {
+					if (verboseLogging) {addLogEntry("Ignoring online deletion for excluded dotfile: " ~ existingDatabaseItem.name, ["verbose"]);}
 				// An online deletion in --download-only mode without cleanup must
 				// preserve the local item and its database identity. This guard
 				// applies only to deletion events: online content updates still
@@ -3230,6 +3406,12 @@ class SyncEngine {
 					// Stop all subsequent generic filtering/action classification for this item.
 					unwanted = true;
 				}
+			}
+
+			// A dotfile exclusion is not a generic skipped-parent deletion reason.
+			if (!excludedByNoSync && pathExcludedByDotfiles(newItemPath)) {
+				if (verboseLogging) {addLogEntry("Skipping item - .file or .folder: " ~ newItemPath, ["verbose"]);}
+				continue;
 			}
 
 			// Check the skippedItems array for the parent id of this JSONItem if this is something we need to skip
@@ -3752,6 +3934,16 @@ class SyncEngine {
 		}
 		if (!noSyncProtectedItems.empty) {
 			noSyncProtectedItems.clear();
+		}
+
+		// Do not commit an incremental checkpoint if a supplemental subtree transfer
+		// failed. The original directory event must remain available for retry.
+		if (nativeSubtreeDiscoveryPerformed && !fileDownloadFailures.empty) {
+			addLogEntry("Retaining the previous deltaLink because native delta directory discovery downloads did not complete", ["verbose"]);
+			deltaLinkCache.driveId = null;
+			deltaLinkCache.itemId = null;
+			deltaLinkCache.latestDeltaLink = null;
+			latestDeltaLink = null;
 		}
 
 		// Was exitHandlerTriggered flagged
@@ -6076,6 +6268,10 @@ class SyncEngine {
 				if (!itemDB.selectById(i[0], i[1], item)) continue; // check if the item is in the db
 				// Compute this item path
 				path = computeItemPath(i[0], i[1]);
+				if (pathExcludedByDotfiles(path)) {
+					if (verboseLogging) {addLogEntry("Retaining local data excluded by skip_dotfiles: " ~ path, ["verbose"]);}
+					continue;
+				}
 
 				// Log the action if the path exists .. it may of already been removed and this is a legacy array item
 				if (exists(path)) {
@@ -6162,6 +6358,10 @@ class SyncEngine {
 				if (!itemDB.selectById(i[0], i[1], item)) continue; // check if the item is in the db
 				// Compute this item path
 				path = computeItemPath(i[0], i[1]);
+				if (pathExcludedByDotfiles(path)) {
+					if (verboseLogging) {addLogEntry("Retaining local data excluded by skip_dotfiles: " ~ path, ["verbose"]);}
+					continue;
+				}
 
 				// Log the action if the path exists .. it may of already been removed and this is a legacy array item
 				if (exists(path)) {
@@ -6684,6 +6884,9 @@ class SyncEngine {
 						break;
 					}
 
+					if (appConfig.getValueBool("skip_dotfiles") &&
+						!itemDB.idInLocalDatabase(outOfSyncItem.driveId, outOfSyncItem.id)) continue;
+
 					if (appConfig.getValueBool("check_nosync")) {
 						string outOfSyncLocalPath = buildNormalizedPath(computeItemPath(outOfSyncItem.driveId, outOfSyncItem.id));
 						if (pathIsProtectedByNoSync(outOfSyncLocalPath)) {
@@ -6692,6 +6895,16 @@ class SyncEngine {
 								outOfSyncItem.syncStatus = "Y";
 								itemDB.upsert(outOfSyncItem);
 							}
+							continue;
+						}
+					}
+
+					// Exclusion is not absence. A pruned hidden directory and its
+					// descendants must never enter the generated deletion workflow.
+					if (appConfig.getValueBool("skip_dotfiles")) {
+						string excludedPath = computeItemPath(outOfSyncItem.driveId, outOfSyncItem.id);
+						if (pathExcludedByDotfiles(excludedPath)) {
+							retireExcludedDotfileTracking(outOfSyncItem, excludedPath);
 							continue;
 						}
 					}
@@ -6825,6 +7038,39 @@ class SyncEngine {
 			if (databaseItemsToDeleteOnline.length > 0) {
 				// There are items to delete online
 				addLogEntry("Deleted local items to delete on Microsoft OneDrive: " ~ to!string(databaseItemsToDeleteOnline.length));
+				// Evaluate the aggregate reconciliation batch before issuing any of its remote deletes.
+				// Direct monitor-driven deletes retain their existing per-operation safeguard.
+				if (!noRemoteDelete && !appConfig.getValueBool("force") && databaseItemsToDeleteOnline.length > 1) {
+					struct DeletionIdentity {
+						string driveId;
+						string id;
+					}
+					bool[DeletionIdentity] affectedItems;
+					foreach (candidate; databaseItemsToDeleteOnline) {
+						if (exitHandlerTriggered) break;
+						if (pathIsProtectedByNoSync(candidate.localFilePath)) continue;
+
+						auto itemToDelete = candidate.dbItem;
+						auto identity = DeletionIdentity(itemToDelete.driveId, itemToDelete.id);
+						// A parent candidate may already have accounted for this item.
+						if (identity in affectedItems) continue;
+						affectedItems[identity] = true;
+						if (itemToDelete.type == ItemType.dir) {
+							foreach (child; getChildren(itemToDelete.driveId, itemToDelete.id)) {
+								affectedItems[DeletionIdentity(child.driveId, child.id)] = true;
+							}
+						}
+					}
+
+					long itemsToDelete = cast(long) affectedItems.length;
+					if (!exitHandlerTriggered && itemsToDelete > 0 && itemsToDelete >= appConfig.getValueLong("classify_as_big_delete")) {
+						addLogEntry("ERROR: An attempt to remove a large volume of data from OneDrive has been detected. Exiting client to preserve your data on Microsoft OneDrive", ["info", "notify"]);
+						addLogEntry("ERROR: The total number of items being deleted is: " ~ to!string(itemsToDelete));
+						addLogEntry("ERROR: To delete a large volume of data use --force or increase the config value 'classify_as_big_delete' to a larger value");
+						forceExit(EXIT_BIG_DELETE_DETECTED);
+					}
+				}
+
 				foreach(localItemToDeleteOnline; databaseItemsToDeleteOnline) {
 					// Check if exitHandlerTriggered is true
 					if (exitHandlerTriggered) {
@@ -6904,6 +7150,10 @@ class SyncEngine {
 			return;
 		}
 
+		// A previously retired directory may have cascaded to descendants in the
+		// caller's database snapshot. Do not resolve stale identities.
+		if (appConfig.getValueBool("skip_dotfiles") && !itemDB.idInLocalDatabase(dbItem.driveId, dbItem.id)) return;
+
 		// Compute this dbItem path early as we we use this path often
 		localFilePath = buildNormalizedPath(computeItemPath(dbItem.driveId, dbItem.id));
 
@@ -6911,6 +7161,11 @@ class SyncEngine {
 		// originally synchronised. Do not infer local changes/deletions beneath it.
 		if (pathIsProtectedByNoSync(localFilePath)) {
 			if (verboseLogging) {addLogEntry("Skipping database consistency processing for path protected by .nosync: " ~ localFilePath, ["verbose"]);}
+			return;
+		}
+
+		if (pathExcludedByDotfiles(localFilePath)) {
+			retireExcludedDotfileTracking(dbItem, localFilePath);
 			return;
 		}
 
@@ -7418,6 +7673,48 @@ class SyncEngine {
 		return false;
 	}
 
+	// Flat delta items, DB records and queued actions can refer directly to a
+	// descendant without visiting its directory first. Honour the excluded
+	// directory boundary using the existing basename test for each parent.
+	// The input is a logical sync-root-relative path, not an owner-side path.
+	private bool pathExcludedByDotfiles(string logicalPath) {
+		if (!appConfig.getValueBool("skip_dotfiles") || logicalPath.empty) return false;
+		string currentPath = buildNormalizedPath(logicalPath);
+		if (isAbsolute(currentPath)) {
+			currentPath = buildNormalizedPath(relativePath(currentPath, getcwd()));
+		}
+		if (currentPath == ".." || startsWith(currentPath, "../")) return false;
+		while (!currentPath.empty && currentPath != ".") {
+			if (isDotFile(currentPath)) return true;
+			string parentPath = dirName(currentPath);
+			if (parentPath == currentPath) break;
+			currentPath = parentPath;
+		}
+		return false;
+	}
+
+	// Retire obsolete ordinary tracking without calling a filesystem or remote
+	// deletion routine. The DB foreign key cascades to tracked descendants.
+	// Leave shared-drive tie records to their existing identity handling; their
+	// excluded paths remain protected by the same action-time guards.
+	private void retireExcludedDotfileTracking(Item item, string localPath) {
+		if (item.driveId != appConfig.defaultDriveId || item.parentId.empty ||
+			(item.type != ItemType.file && item.type != ItemType.dir) || !item.remoteDriveId.empty) return;
+		// A shared-folder shortcut may be contained by an ordinary directory.
+		// Do not detach a subtree containing a cross-drive mapping here.
+		if (item.type == ItemType.dir) {
+			foreach (child; getChildren(item.driveId, item.id)) {
+				if (child.type == ItemType.remote || !child.remoteDriveId.empty) return;
+			}
+		}
+		if (verboseLogging) {addLogEntry("Removing obsolete dotfile database tracking; retaining local and online data: " ~ localPath, ["verbose"]);}
+		itemDB.deleteById(item.driveId, item.id);
+		if (itemDB.idInLocalDatabase(item.driveId, item.id)) {
+			addLogEntry("ERROR: Unable to remove obsolete dotfile database tracking: " ~ localPath, ["error", "notify"]);
+			forceExit();
+		}
+	}
+
 	// Does this local path (directory or file) get excluded from any operation based on any client side filtering rules?
 	bool checkPathAgainstClientSideFiltering(string localFilePath) {
 		// Function Start Time
@@ -7468,21 +7765,10 @@ class SyncEngine {
 			}
 		}
 
-		// - skip_dotfiles
-		if (!clientSideRuleExcludesPath) {
-			// Do we need to check skip dot files if configured
-			if (appConfig.getValueBool("skip_dotfiles")) {
-				if (isDotFile(localFilePath)) {
-					if (!syncListConfigured) {
-						// 'sync_list' is not in use
-						if (verboseLogging) {addLogEntry("Skipping item - .file or .folder: " ~ localFilePath, ["verbose"]);}
-						clientSideRuleExcludesPath = true;
-					} else {
-						// 'sync_list' is in use - potentially skipping .file or .folder but it may be included via 'sync_list'
-						if (verboseLogging) {addLogEntry("Potentially skipping item - .file or .folder (sync_list inclusion check to be done): " ~ localFilePath, ["verbose"]);}
-					}
-				}
-			}
+		// - skip_dotfiles (independent of sync_list inclusion)
+		if (!clientSideRuleExcludesPath && appConfig.getValueBool("skip_dotfiles") && isDotFile(localFilePath)) {
+			if (verboseLogging) {addLogEntry("Skipping item - .file or .folder: " ~ localFilePath, ["verbose"]);}
+			clientSideRuleExcludesPath = true;
 		}
 
 		// - skip_symlinks
@@ -7646,7 +7932,7 @@ class SyncEngine {
 
 		// Check the path against client side filtering rules
 		// - check_nosync (MISSING)
-		// - skip_dotfiles (MISSING)
+		// - skip_dotfiles
 		// - skip_symlinks (MISSING)
 		// - skip_dir
 		// - skip_file
@@ -7691,6 +7977,37 @@ class SyncEngine {
 					addLogEntry("Overriding calculatedParentalPath using active shared-folder generated-delta logical path = " ~ generatedSharedFolderParentalPath, ["debug"]);
 				}
 				calculatedParentalPath = generatedSharedFolderParentalPath;
+			}
+		}
+
+		// Apply dotfile exclusion before sync_list can materialise an item or its
+		// missing parents. Native delta is flat: its current parent path is more
+		// authoritative than a possibly stale DB path after an online move.
+		if (appConfig.getValueBool("skip_dotfiles")) {
+			string dotfilePath = thisItemName;
+			string sharedLogicalPath = computeGeneratedSharedFolderDeltaPath(onedriveJSONItem);
+			if (!sharedLogicalPath.empty) {
+				dotfilePath = sharedLogicalPath;
+			} else if (normaliseDisplaySyncStatusDriveId(thisItemDriveId) == appConfig.defaultDriveId &&
+				hasParentReferencePath(onedriveJSONItem)) {
+				string parentPath = onedriveJSONItem["parentReference"]["path"].str;
+				auto rootSeparator = parentPath.indexOf(":");
+				if (rootSeparator != -1) {
+					parentPath = parentPath[rootSeparator + 1 .. $];
+					if (containsURLEncodedItems(parentPath)) {
+						try { parentPath = decodeComponent(parentPath); }
+						catch (URIException exception) { /* Retain the original path on invalid encoding. */ }
+					}
+					dotfilePath = ensureStartsWithDotSlash(parentPath ~ "/" ~ thisItemName);
+				} else if (parentInDatabase) {
+					dotfilePath = calculatedParentalPath ~ "/" ~ thisItemName;
+				}
+			} else if (parentInDatabase) {
+				dotfilePath = calculatedParentalPath ~ "/" ~ thisItemName;
+			}
+			if (pathExcludedByDotfiles(dotfilePath)) {
+				if (verboseLogging) {addLogEntry("Skipping item - .file or .folder: " ~ dotfilePath, ["verbose"]);}
+				return true;
 			}
 		}
 
@@ -8050,6 +8367,13 @@ class SyncEngine {
 				// This then makes the path output with 'sync_list' consistent, and, more importantly consistent for 'sync_list' evaluations
 				newItemPath = ensureStartsWithDotSlash(newItemPath);
 
+				// The resolved logical path can expose an excluded parent when the
+				// initial JSON item had insufficient parent information.
+				if (pathExcludedByDotfiles(newItemPath)) {
+					if (verboseLogging) {addLogEntry("Skipping item - .file or .folder: " ~ newItemPath, ["verbose"]);}
+					return true;
+				}
+
 				// Check for HTML entities (e.g., '%20' for space) in newItemPath
 				if (containsURLEncodedItems(newItemPath)) {
 					if (verboseLogging) {
@@ -8113,7 +8437,9 @@ class SyncEngine {
 							// Log that this parental structure needs to be created
 							if (verboseLogging) {addLogEntry("Parental Path structure needs to be created to support included file: " ~ newParentalPath, ["verbose"]);}
 							// Recursively, stepping backward from 'thisItemParentId', query online, save entry to DB and create the local path structure
-							createLocalPathStructure(onedriveJSONItem, newParentalPath);
+							if (!createLocalPathStructure(onedriveJSONItem, newParentalPath)) {
+								return true;
+							}
 
 							// If this is --dry-run
 							if (dryRun) {
@@ -8138,7 +8464,9 @@ class SyncEngine {
 							// before this included directory can be materialised locally.
 							string newParentalPath = dirName(newItemPath);
 							if (verboseLogging) {addLogEntry("Parental Path structure needs to be created to support included directory: " ~ newParentalPath, ["verbose"]);}
-							createLocalPathStructure(onedriveJSONItem, newParentalPath);
+							if (!createLocalPathStructure(onedriveJSONItem, newParentalPath)) {
+								return true;
+							}
 						}
 
 						Item includedDirectoryItem = makeItem(onedriveJSONItem);
@@ -8236,7 +8564,8 @@ class SyncEngine {
 	}
 
 	// When using 'sync_list' if a file is to be included, ensure that the path that the file resides in, is available locally and in the database, and the path exists locally
-	void createLocalPathStructure(JSONValue onedriveJSONItem, string newLocalParentalPath) {
+	bool createLocalPathStructure(JSONValue onedriveJSONItem, string newLocalParentalPath) {
+		if (pathExcludedByDotfiles(newLocalParentalPath)) return false;
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -8254,6 +8583,9 @@ class SyncEngine {
 		OneDriveApi onlinePathOneDriveApiInstance;
 		onlinePathOneDriveApiInstance = new OneDriveApi(appConfig);
 		onlinePathOneDriveApiInstance.initialise();
+		scope(exit) {
+			if (onlinePathOneDriveApiInstance !is null) onlinePathOneDriveApiInstance.releaseCurlEngine();
+		}
 		string thisItemDriveId;
 		string thisItemParentId;
 
@@ -8293,6 +8625,11 @@ class SyncEngine {
 
 				// There needs to be a valid JSON response with the fields required below.
 				if ((onlinePathData.type() == JSONType.object) && (hasParentReferenceDriveId(onlinePathData)) && ((hasParentReferenceId(onlinePathData)) || (hasId(onlinePathData)))) {
+					if (appConfig.getValueBool("skip_dotfiles") && hasName(onlinePathData) &&
+						isDotFile(onlinePathData["name"].str) &&
+						!(sharedFolderDeltaGeneration && hasId(onlinePathData) &&
+							currentSharedFolderOwnerItemId == onlinePathData["id"].str)) return false;
+
 					// Only the actual owner-side shared root may create its database tie records.
 					if (sharedFolderDeltaGeneration) {
 						if ((hasId(onlinePathData)) && (currentSharedFolderOwnerItemId == onlinePathData["id"].str)) {
@@ -8319,7 +8656,10 @@ class SyncEngine {
 					// Is this item's grandparent data in the database?
 					if (!itemDB.idInLocalDatabase(grandparentItemDriveId, grandparentItemParentId)) {
 						// grandparent needs to be added
-						createLocalPathStructure(onlinePathData, dirName(newLocalParentalPath));
+						if (!createLocalPathStructure(onlinePathData, dirName(newLocalParentalPath))) return false;
+					} else if (appConfig.getValueBool("skip_dotfiles") &&
+						pathExcludedByDotfiles(computeItemPath(grandparentItemDriveId, grandparentItemParentId))) {
+						return false;
 					}
 
 					// If this is --dry-run
@@ -8361,6 +8701,7 @@ class SyncEngine {
 			// Combine module name & running Function
 			displayFunctionProcessingTime(thisFunctionName, functionStartTime, Clock.currTime(), logKey);
 		}
+		return true;
 	}
 
 	// Process the list of local changes to upload to OneDrive
@@ -8450,6 +8791,11 @@ class SyncEngine {
 		// boundary immediately before any upload work begins.
 		if (pathIsProtectedByNoSync(localFilePath)) {
 			if (verboseLogging) {addLogEntry("Skipping changed-file upload for path protected by .nosync: " ~ localFilePath, ["verbose"]);}
+			return;
+		}
+
+		if (pathExcludedByDotfiles(localFilePath)) {
+			if (verboseLogging) {addLogEntry("Skipping changed-file upload for path excluded by skip_dotfiles: " ~ localFilePath, ["verbose"]);}
 			return;
 		}
 
@@ -9316,7 +9662,7 @@ class SyncEngine {
 				// Create the upload session using the latest online data 'currentOnlineData' etag
 				try {
 					// create the session
-					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), currentOnlineItemData.eTag, threadUploadSessionFilePath);
+					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), currentOnlineItemData.eTag, threadUploadSessionFilePath, targetItemId);
 				} catch (OneDriveException exception) {
 					bool preconditionRecoveryHandled = false;
 
@@ -9345,7 +9691,7 @@ class SyncEngine {
 								if (remoteContentUnchanged) {
 									if (debugLogging) {addLogEntry("Microsoft Graph returned HTTP 412 during modified upload-session creation, but the refreshed remote content identity is unchanged; retrying once: " ~ localFilePath, ["debug"]);}
 									try {
-										uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), refreshedOnlineJSONData["eTag"].str, threadUploadSessionFilePath);
+										uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), refreshedOnlineJSONData["eTag"].str, threadUploadSessionFilePath, targetItemId);
 									} catch (OneDriveException retryException) {
 										displayOneDriveErrorMessage(retryException.msg, thisFunctionName);
 									} catch (FileException retryException) {
@@ -9691,6 +10037,10 @@ class SyncEngine {
 
 	// Scan the local filesystem for new data to upload
 	void scanLocalFilesystemPathForNewDataToUpload(string path) {
+		if (pathExcludedByDotfiles(path)) {
+			if (verboseLogging) {addLogEntry("Skipping scan of path excluded by skip_dotfiles: " ~ path, ["verbose"]);}
+			return;
+		}
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -10033,6 +10383,13 @@ class SyncEngine {
 		// exist in items.sqlite3. Stop before DB-presence shortcuts or traversal.
 		if (pathIsProtectedByNoSync(path)) {
 			if (verboseLogging) {addLogEntry("Skipping local path protected by .nosync: " ~ path, ["verbose"]);}
+			return;
+		}
+
+		// Do not traverse a previously tracked hidden directory just because its
+		// record exists in the DB. isDotFile() still tests only the current item.
+		if (appConfig.getValueBool("skip_dotfiles") && isDotFile(path)) {
+			if (verboseLogging) {addLogEntry("Skipping item - .file or .folder: " ~ path, ["verbose"]);}
 			return;
 		}
 
@@ -10748,6 +11105,11 @@ class SyncEngine {
 
 		if (pathIsProtectedByNoSync(thisNewPathToCreate)) {
 			if (verboseLogging) {addLogEntry("Skipping online directory creation for path protected by .nosync: " ~ thisNewPathToCreate, ["verbose"]);}
+			return;
+		}
+
+		if (pathExcludedByDotfiles(thisNewPathToCreate)) {
+			if (verboseLogging) {addLogEntry("Skipping online directory creation for path excluded by skip_dotfiles: " ~ thisNewPathToCreate, ["verbose"]);}
 			return;
 		}
 
@@ -11591,6 +11953,11 @@ class SyncEngine {
 			return;
 		}
 
+		if (pathExcludedByDotfiles(fileToUpload)) {
+			if (verboseLogging) {addLogEntry("Skipping new-file upload for path excluded by skip_dotfiles: " ~ fileToUpload, ["verbose"]);}
+			return;
+		}
+
 		// Debug for the moment
 		if (debugLogging) {addLogEntry("fileToUpload: " ~ fileToUpload, ["debug"]);}
 
@@ -12388,7 +12755,7 @@ class SyncEngine {
 	}
 
 	// Create the OneDrive Upload Session
-	JSONValue createSessionForFileUpload(OneDriveApi activeOneDriveApiInstance, string fileToUpload, string parentDriveId, string parentId, string filename, string eTag, string threadUploadSessionFilePath) {
+	JSONValue createSessionForFileUpload(OneDriveApi activeOneDriveApiInstance, string fileToUpload, string parentDriveId, string parentId, string filename, string eTag, string threadUploadSessionFilePath, string targetItemId = null) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -12437,7 +12804,7 @@ class SyncEngine {
 			];
 
 		// Try to create the upload session for this file
-		uploadSession = activeOneDriveApiInstance.createUploadSession(parentDriveId, parentId, filename, eTag, fileSystemInfo);
+		uploadSession = activeOneDriveApiInstance.createUploadSession(parentDriveId, parentId, filename, eTag, fileSystemInfo, targetItemId);
 
 		if (uploadSession.type() == JSONType.object) {
 			// a valid session object was created
@@ -12451,6 +12818,7 @@ class SyncEngine {
 				uploadSession["sourceFileInode"] = to!string(sourceIdentity.inode);
 				uploadSession["targetDriveId"] = parentDriveId;
 				uploadSession["targetParentId"] = parentId;
+				if (!targetItemId.empty) uploadSession["targetItemId"] = targetItemId;
 
 				// Save the complete session state before any fragment upload begins
 				saveSessionFile(threadUploadSessionFilePath, uploadSession);
@@ -12781,7 +13149,8 @@ class SyncEngine {
 						uploadSessionData["targetParentId"].str,
 						baseName(uploadSessionData["localPath"].str),
 						null,
-						threadUploadSessionFilePath
+						threadUploadSessionFilePath,
+						("targetItemId" in uploadSessionData) ? uploadSessionData["targetItemId"].str : null
 					);
 
 					// The expired session can no longer be used. Adopt the replacement session as the
@@ -12807,7 +13176,8 @@ class SyncEngine {
 						uploadSessionData["targetParentId"].str,
 						baseName(uploadSessionData["localPath"].str),
 						null,
-						threadUploadSessionFilePath
+						threadUploadSessionFilePath,
+						("targetItemId" in uploadSessionData) ? uploadSessionData["targetItemId"].str : null
 					);
 
 					// Do not retry the failed fragment against a fresh session using the old session's
@@ -13011,6 +13381,11 @@ class SyncEngine {
 		// being created after database consistency queued the delete.
 		if (pathIsProtectedByNoSync(path)) {
 			if (verboseLogging) {addLogEntry("Skipping remote delete for path protected by .nosync: " ~ path, ["verbose"]);}
+			return;
+		}
+
+		if (pathExcludedByDotfiles(path)) {
+			if (verboseLogging) {addLogEntry("Skipping remote delete for path excluded by skip_dotfiles: " ~ path, ["verbose"]);}
 			return;
 		}
 
@@ -15241,7 +15616,7 @@ class SyncEngine {
 		// - sync_list
 		// - skip_size
 		if (disposition == LocalMoveTargetDisposition.syncable) {
-			if (checkPathAgainstClientSideFiltering(newPath)) {
+			if (pathExcludedByDotfiles(newPath) || checkPathAgainstClientSideFiltering(newPath)) {
 				disposition = LocalMoveTargetDisposition.excludedFromSyncScope;
 			}
 		}
@@ -17691,6 +18066,20 @@ class SyncEngine {
 		if (!("targetDriveId" in sessionFileData) || (sessionFileData["targetDriveId"].type() != JSONType.string) || sessionFileData["targetDriveId"].str.empty ||
 			!("targetParentId" in sessionFileData) || (sessionFileData["targetParentId"].type() != JSONType.string) || sessionFileData["targetParentId"].str.empty) {
 			if (debugLogging) {addLogEntry("SESSION-RESUME: Missing or invalid targetDriveId/targetParentId data in: " ~ sessionFilePath, ["debug"]);}
+
+			// Display function processing time if configured to do so
+			if (appConfig.getValueBool("display_processing_time") && debugLogging) {
+				displayFunctionProcessingTime(thisFunctionName, functionStartTime, Clock.currTime(), logKey);
+			}
+
+			// return session file is invalid
+			return false;
+		}
+
+		// Existing-item targeting is optional for new uploads and older session files.
+		if (("targetItemId" in sessionFileData) &&
+			((sessionFileData["targetItemId"].type() != JSONType.string) || sessionFileData["targetItemId"].str.empty)) {
+			if (debugLogging) {addLogEntry("SESSION-RESUME: Invalid targetItemId data in: " ~ sessionFilePath, ["debug"]);}
 
 			// Display function processing time if configured to do so
 			if (appConfig.getValueBool("display_processing_time") && debugLogging) {
