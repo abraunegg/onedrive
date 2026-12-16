@@ -17165,7 +17165,8 @@ class SyncEngine {
 				}
 			}
 
-			bool liveItemExcluded = checkJSONAgainstClientSideFiltering(onedriveJSONItem);
+			bool excludedBySkipDir = false;
+			bool liveItemExcluded = checkJSONAgainstClientSideFiltering(onedriveJSONItem, null, &excludedBySkipDir);
 			bool existingPathExcluded = true;
 			if (existingDBEntry && !existingItemPath.empty) {
 				existingPathExcluded = checkPathAgainstClientSideFiltering(existingItemPath);

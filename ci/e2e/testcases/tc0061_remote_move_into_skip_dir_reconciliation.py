@@ -146,6 +146,9 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
         album_paths = [album_source, f"{album_source}/Nested", f"{album_source}/EmptyChild", *album_payload]
         native_anchor = f"{native_scope}/anchor.txt"
         native_control = f"{native_archive}/local-only.txt"
+        status_only_dir = f"{native_archive}/StatusOnly/Nested"
+        status_only_file = f"{status_only_dir}/status.txt"
+        status_only_content = "Excluded online status control\n"
         native_sync_root = case_work_dir / "native-skip-client-syncroot"
         native_conf = case_work_dir / "conf-native-skip-client"
         reset_directory(native_sync_root)
@@ -245,7 +248,8 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             "mutator_monitor": (case_log_dir / "phase3_mutator_monitor_stdout.log", case_log_dir / "phase3_mutator_monitor_stderr.log"),
             "reconcile": (case_log_dir / "phase4_linux_skip_reconcile_stdout.log", case_log_dir / "phase4_linux_skip_reconcile_stderr.log"),
             **{phase: (case_log_dir / f"{phase}_stdout.log", case_log_dir / f"{phase}_stderr.log")
-               for phase in ("native_baseline", "native_reconcile", "native_repeat")},
+               for phase in ("native_baseline", "native_status_baseline", "status_seed", "native_status_excluded",
+                             "native_status_pending_move", "native_reconcile", "native_repeat", "native_status_converged")},
             "verify": (case_log_dir / "phase5_remote_truth_verify_stdout.log", case_log_dir / "phase5_remote_truth_verify_stderr.log"),
         }
 
@@ -525,6 +529,56 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             return self.fail_result(self.case_id, self.name, str(error), artifacts, details)
         write_text_file(native_sync_root / native_control, "Excluded local data must survive\n")
 
+        # Status must use the same skip_dir ancestor evaluation as native delta.
+        # Keep the receiver's cursor unchanged so the excluded-only changes are
+        # still pending when the subsequent tracked directory move is assessed.
+        status_command = ["--display-sync-status" if arg == "--sync" else arg for arg in native_command]
+
+        def check_native_status(phase: str, pending_move: bool = False, expect_excluded: bool = False) -> list[str]:
+            result = self._run_phase(
+                context=context, command=status_command,
+                stdout_file=phase_files[phase][0], stderr_file=phase_files[phase][1],
+                details=details, detail_key=phase,
+            )
+            output = result.stdout + "\n" + result.stderr
+            expected_status = "NOT IN SYNC" if pending_move else "IN SYNC"
+            failures = []
+            if result.returncode != 0 or f"Overall status: {expected_status}" not in output:
+                failures.append(f"{phase}: expected {expected_status}")
+            if "No pending local changes detected." not in output:
+                failures.append(f"{phase}: unexpected pending local changes")
+            if pending_move:
+                for label, value in (("Pending remote items", 1), ("Deleted items", 0), ("New files", 0),
+                                     ("New directories", 0), ("Files requiring download", 0), ("Moved or renamed items", 1)):
+                    if not re.search(rf"^(?:DEBUG:\s*)?\s*{re.escape(label)}:\s+{value}\s*$", output, re.MULTILINE):
+                        failures.append(f"{phase}: expected {label}: {value}")
+                if "Approximate download data:" in output:
+                    failures.append(f"{phase}: unexpected download estimate")
+            elif "No pending remote changes detected." not in output:
+                failures.append(f"{phase}: unexpected pending remote changes")
+            # The nested directory and its file each produce the same parent-path
+            # exclusion diagnostic. Require both so an empty delta cannot pass.
+            if expect_excluded and output.count(f"Skipping path - excluded by skip_dir config: /{status_only_dir}\n") < 2:
+                failures.append(f"{phase}: excluded directory/file delta evidence missing")
+            details[f"{phase}_failures"] = failures
+            return failures
+
+        status_failures = check_native_status("native_status_baseline")
+        if not status_failures:
+            write_text_file(mutator_sync_root / status_only_file, status_only_content)
+            status_seed = self._run_phase(
+                context=context, command=mutator_prepare_archive_command + ["--upload-only"],
+                stdout_file=phase_files["status_seed"][0], stderr_file=phase_files["status_seed"][1],
+                details=details, detail_key="status_seed",
+            )
+            if status_seed.returncode != 0:
+                status_failures.append("Failed to seed excluded online status control")
+            else:
+                status_failures.extend(check_native_status("native_status_excluded", expect_excluded=True))
+        if status_failures:
+            self._write_metadata(metadata_file, details)
+            return self.fail_result(self.case_id, self.name, "; ".join(status_failures), artifacts, details)
+
         # Phase 3: run the mutator as a real synced endpoint in --monitor mode,
         # then move the local files while monitor is active. This avoids the
         # standalone --sync delete + upload path and validates that the online
@@ -775,7 +829,7 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
         )
 
         # Native reconciliation uses the original database, no resync or single-directory.
-        native_failures = []
+        native_failures = check_native_status("native_status_pending_move", pending_move=True, expect_excluded=True)
         for phase in ("native_reconcile", "native_repeat"):
             result = self._run_phase(
                 context=context, command=native_command,
@@ -811,6 +865,9 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
                 native_failures.append(f"{phase}: {error}")
             if native_failures:
                 break
+
+        if not native_failures:
+            native_failures.extend(check_native_status("native_status_converged"))
 
         # Phase 5: unfiltered verification only. This phase intentionally does not
         # use skip_dir because its purpose is to prove the remote truth still has
@@ -904,6 +961,8 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
                 destination = relative.replace(album_source, album_destination, 1)
                 if (verify_sync_root / destination).read_text(encoding="utf-8") != content:
                     failures.append(f"Remote album content mismatch: {destination}")
+            if (verify_sync_root / status_only_file).read_text(encoding="utf-8") != status_only_content:
+                failures.append("Remote excluded status control content changed")
             if (verify_sync_root / album_source).exists() or not (verify_sync_root / album_destination / "EmptyChild").is_dir() or (verify_sync_root / native_control).exists():
                 failures.append("Remote album tree or excluded local control incorrect")
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
