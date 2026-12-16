@@ -333,10 +333,11 @@ def perform_full_account_cleanup(
             },
         )
 
-    # Phase 3: propagate deletions online
+    # Phase 3: propagate deletions online (intentional bulk cleanup).
     phase3_command = [
         onedrive_bin, "--display-running-config",
         "--sync",
+        "--force",
         "--verbose",
         "--confdir",
         str(config_dir),

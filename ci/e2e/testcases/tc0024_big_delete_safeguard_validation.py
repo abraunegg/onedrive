@@ -1,21 +1,28 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
+import sqlite3
+import subprocess
 import time
+import uuid
+from contextlib import closing
 from pathlib import Path
 
-from framework.base import E2ETestCase
 from framework.context import E2EContext
 from framework.manifest import build_manifest, write_manifest
 from framework.result import TestResult
 from framework.utils import command_to_string, reset_directory, run_command, write_onedrive_config, write_text_file
 
+from testcases.monitor_case_base import MonitorModeTestCaseBase
 
-class TestCase0024BigDeleteSafeguardValidation(E2ETestCase):
+
+class TestCase0024BigDeleteSafeguardValidation(MonitorModeTestCaseBase):
     case_id = "0024"
     name = "big delete safeguard validation"
-    description = "Validate classify_as_big_delete protection and forced acknowledgement via --force"
+    description = "Validate individual and aggregate classify_as_big_delete protection and forced acknowledgement via --force"
     EXIT_BIG_DELETE_DETECTED = 77
 
     def _write_config(
@@ -45,7 +52,7 @@ class TestCase0024BigDeleteSafeguardValidation(E2ETestCase):
         write_text_file(stderr_file, result.stderr)
         return result
 
-    def run(self, context: E2EContext) -> TestResult:
+    def _run_single_directory(self, context: E2EContext) -> TestResult:
         layout = self.prepare_case_layout(
             context,
             case_dir_name="tc0024",
@@ -549,3 +556,387 @@ class TestCase0024BigDeleteSafeguardValidation(E2ETestCase):
             )
 
         return self.pass_result(self.case_id, self.name, artifacts, details)
+
+    def run(self, context: E2EContext) -> TestResult:
+        results = []
+        executed = []
+        if context.should_run_scenario(self.case_id, "single-directory"):
+            results.append(self._run_single_directory(context))
+            executed.append("single-directory")
+
+        selected = context.selected_scenarios_for_case(self.case_id)
+        if not selected or selected - {"single-directory"}:
+            results.append(self._run_aggregate(context))
+
+        artifacts = []
+        details = {}
+        failures = []
+        for result in results:
+            artifacts.extend(result.artifacts)
+            executed.extend(result.details.get("executed_scenario_ids", []))
+            details.update(result.details)
+            if result.status != "pass":
+                failures.append(result.reason)
+        details["executed_scenario_ids"] = executed
+        if failures:
+            return self.fail_result(self.case_id, self.name, " | ".join(failures), artifacts, details)
+        return self.pass_result(self.case_id, self.name, artifacts, details)
+
+    WARNING = "ERROR: An attempt to remove a large volume of data from OneDrive has been detected"
+    COUNT = "ERROR: The total number of items being deleted is: "
+    DELETE = "Deleting item from Microsoft OneDrive: "
+    BATCH = "Deleted local items to delete on Microsoft OneDrive: "
+    DRY_DELETE = "DRY-RUN: Not performing online delete activity due to --dry-run"
+
+    @staticmethod
+    def _rows(db: Path) -> list[tuple]:
+        with closing(sqlite3.connect(db)) as conn:
+            if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise RuntimeError("SQLite integrity check failed")
+            if conn.execute("PRAGMA foreign_key_check").fetchall():
+                raise RuntimeError("SQLite foreign key check failed")
+            return conn.execute("SELECT * FROM item ORDER BY driveId, id").fetchall()
+
+    @staticmethod
+    def _populate(db: Path, root: Path, drive: str, parent: str,
+                  files: int, folders: tuple[int, ...], nested: bool,
+                  protected: int) -> None:
+        """Materialise local objects, insert corresponding rows, then remove objects.
+
+        No authentic item ID is reused for a synthetic row. The actual drive and
+        enclosing folder identities are retained to exercise real path resolution.
+        """
+        prefix = "E2E_W01_" + uuid.uuid4().hex
+        rows = []
+        def add(path: Path, parent_id: str, kind: str) -> str:
+            item_id = prefix + "_" + str(len(rows))
+            if kind == "dir":
+                path.mkdir(parents=True, exist_ok=True)
+            else:
+                write_text_file(path, "Synthetic W01 fixture\n")
+            rows.append((drive, item_id, path.name, kind, "2020-01-01T00:00:00Z",
+                         parent_id, "Y", str(len(b"Synthetic W01 fixture\n")) if kind == "file" else "0"))
+            return item_id
+
+        for index in range(files):
+            path = root / f"missing-file-{index:04d}.txt"
+            add(path, parent, "file")
+            path.unlink()
+        for index, count in enumerate(folders):
+            path = root / f"missing-folder-{index:04d}"
+            folder_id = add(path, parent, "dir")
+            child_path, child_id = path, folder_id
+            if nested:
+                child_path = path / "nested"
+                child_id = add(child_path, folder_id, "dir")
+            for number in range(count):
+                add(child_path / f"file-{number:04d}.txt", child_id, "file")
+            shutil.rmtree(path)
+        if protected:
+            path = root / "protected"
+            folder_id = add(path, parent, "dir")
+            for number in range(protected):
+                child = path / f"file-{number:04d}.txt"
+                add(child, folder_id, "file")
+                child.unlink()
+            write_text_file(path / ".nosync", "W01 protected boundary\n")
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            with conn:
+                conn.executemany(
+                    "INSERT INTO item (driveId,id,name,type,mtime,parentId,syncStatus,size) "
+                    "VALUES (?,?,?,?,?,?,?,?)", rows)
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+
+    def _run_aggregate(self, context: E2EContext) -> TestResult:
+        layout = self.prepare_case_layout(context, case_dir_name="tc0024/aggregate")
+        root_name = f"ZZ_E2E_TC0024_AGGREGATE_{context.run_id}_{os.getpid()}"
+        sync_root = layout.work_dir / "syncroot"
+        root = sync_root / root_name
+        root.mkdir(parents=True)
+        seed_conf = layout.work_dir / "conf-seed"
+        context.prepare_minimal_config_dir(seed_conf, f'sync_dir = "{sync_root}"\n'
+                                           'check_nosync = "true"\n')
+        artifacts: list[str] = []
+        details: dict[str, object] = {"root_name": root_name, "executed_scenario_ids": []}
+        failures: list[str] = []
+
+        def capture(label: str, command: list[str]):
+            context.log(f"Executing TC0024_AGGREGATE {label}: {command_to_string(command)}")
+            if "--monitor" in command:
+                try:
+                    result = subprocess.run(command, cwd=context.repo_root, capture_output=True,
+                                            text=True, errors="replace", timeout=240, check=False)
+                except subprocess.TimeoutExpired as error:
+                    for stream in ("stdout", "stderr"):
+                        path = layout.log_dir / f"{label}_{stream}.log"
+                        value = getattr(error, stream) or ""
+                        write_text_file(path, value.decode(errors="replace") if isinstance(value, bytes) else value)
+                        artifacts.append(str(path))
+                    raise
+            else:
+                result = run_command(command, cwd=context.repo_root)
+            for stream in ("stdout", "stderr"):
+                path = layout.log_dir / f"{label}_{stream}.log"
+                write_text_file(path, getattr(result, stream))
+                artifacts.append(str(path))
+            return result.returncode, result.stdout + "\n" + result.stderr
+
+        command = [context.onedrive_bin, "--display-running-config", "--verbose", "--sync",
+                   "--upload-only", "--confdir", str(seed_conf)]
+        rc, _ = capture("seed", command + ["--resync", "--resync-auth"])
+        if rc != 0:
+            return self.fail_result(self.case_id, self.name, f"Seed failed: {rc}", artifacts, details)
+        seed_db = seed_conf / "items.sqlite3"
+        with closing(sqlite3.connect(seed_db)) as conn:
+            parents = conn.execute("SELECT driveId,id FROM item WHERE name=? AND type='dir'",
+                                   (root_name,)).fetchall()
+        if len(parents) != 1:
+            return self.fail_result(self.case_id, self.name, "Expected one genuine fixture parent", artifacts, details)
+        drive, parent = parents[0]
+        seed_rows = self._rows(seed_db)
+        # Fail closed if the isolated upload-only seed contains any other real
+        # content. Never run a destructive synthetic test on an imported DB.
+        if any(row[4] != "root" and (row[0], row[1]) != (drive, parent) for row in seed_rows):
+            return self.fail_result(self.case_id, self.name, "Seed DB contains unexpected real content", artifacts, details)
+        if any(row[4] == "root" and row[0] != drive for row in seed_rows):
+            return self.fail_result(self.case_id, self.name, "Seed DB contains an unexpected drive", artifacts, details)
+
+        # label, loose files, child counts per missing directory, nested, protected,
+        # threshold, expected affected count (None = permitted), expected queued
+        # candidates, extra CLI flags. All permitted controls are dry-run.
+        scenarios = (
+            ("no-missing-items", 0, (), False, 0, 1, None, 0, ("--dry-run",)),
+            ("files-below", 9, (), False, 0, 10, None, 9, ("--dry-run",)),
+            ("files-exact", 10, (), False, 0, 10, 10, 10, ("--dry-run",)),
+            ("files-above", 11, (), False, 0, 10, 11, 11, ("--dry-run",)),
+            ("folders-below", 0, (3, 4), False, 0, 10, None, 2, ("--dry-run",)),
+            ("folders-exact", 0, (4, 4), False, 0, 10, 10, 2, ()),
+            ("folders-above", 0, (6, 8), False, 0, 10, 16, 2, ()),
+            ("mixed", 3, (6,), False, 0, 10, 10, 4, ()),
+            ("nested", 0, (3, 3), True, 0, 10, 10, 2, ()),
+            ("small-before-large", 2, (12,), False, 0, 10, 15, 3, ()),
+            ("default-scale", 0, (600, 800), False, 0, 1000, 1402, 2, ()),
+            ("default-files", 1000, (), False, 0, 1000, 1000, 1000, ("--dry-run",)),
+            ("default-below", 999, (), False, 0, 1000, None, 999, ("--dry-run",)),
+            ("threshold-one", 1, (), False, 0, 1, 1, 1, ("--dry-run",)),
+            ("single-folder-below", 0, (8,), False, 0, 10, None, 1, ("--dry-run",)),
+            ("single-folder-exact", 0, (9,), False, 0, 10, 10, 1, ("--dry-run",)),
+            ("forced", 0, (6, 8), False, 0, 10, None, 2, ("--dry-run", "--force")),
+            ("no-remote-delete", 11, (), False, 0, 10, None, 11, ("--dry-run", "--no-remote-delete")),
+            ("nosync-excluded", 9, (), False, 12, 10, None, 9, ("--dry-run",)),
+            ("nosync-still-blocks", 10, (), False, 12, 10, 10, 10, ()),
+            ("monitor-startup", 0, (4, 4), False, 0, 10, 10, 2, ("--monitor",)),
+            ("scoped-dedup-below", 0, (6,), False, 0, 10, None, 7, ("--dry-run", "--single-directory", root_name)),
+            ("scoped-dedup-exact", 0, (9,), False, 0, 10, 10, 10, ("--single-directory", root_name)),
+            ("scoped-monitor-startup", 0, (4, 4), False, 0, 10, 10, 10, ("--monitor", "--single-directory", root_name)),
+        )
+        for label, files, folders, nested, protected, threshold, expected, queued, flags in scenarios:
+            if not context.should_run_scenario(self.case_id, label):
+                continue
+            details["executed_scenario_ids"].append(label)
+            conf = layout.work_dir / f"conf-{label}"
+            # Copy only a closed, pristine seed; SQLite backup includes committed WAL data.
+            shutil.copytree(seed_conf, conf, ignore=shutil.ignore_patterns("items.sqlite3*"))
+            db = conf / "items.sqlite3"
+            with closing(sqlite3.connect(seed_db)) as source, closing(sqlite3.connect(db)) as dest:
+                source.backup(dest)
+            try:
+                self._populate(db, root, drive, parent, files, folders, nested, protected)
+                before = self._rows(db)
+                cmd = [context.onedrive_bin, "--display-running-config", "--verbose", "--upload-only",
+                       "--confdir", str(conf), "--classify-as-big-delete", str(threshold)]
+                if "--monitor" not in flags:
+                    cmd.append("--sync")
+                rc, output = capture(label, cmd + list(flags))
+                after = self._rows(db)
+                batches = re.findall(re.escape(self.BATCH) + r"(\d+)\b", output)
+                counts = re.findall(re.escape(self.COUNT) + r"(\d+)\b", output)
+                attempts = output.count(self.DELETE)
+                expected_attempts = (0 if expected is not None and queued > 1 else
+                                     0 if "--no-remote-delete" in flags else queued)
+                if expected is not None and queued == 1:
+                    # Existing individual guard logs the operation before evaluating it.
+                    expected_attempts = 1
+                problems = []
+                if rc != (77 if expected is not None else 0):
+                    problems.append(f"exit {rc}, expected {77 if expected is not None else 0}")
+                expected_batches = [str(queued)] if queued else []
+                if batches != expected_batches:
+                    problems.append(f"queued batches {batches}, expected {expected_batches}")
+                if counts != ([str(expected)] if expected is not None else []):
+                    problems.append(f"safeguard counts {counts}, expected {expected}")
+                if (self.WARNING in output) != (expected is not None):
+                    problems.append("unexpected safeguard diagnostic state")
+                if attempts != expected_attempts:
+                    problems.append(f"delete operation markers {attempts}, expected {expected_attempts}")
+                if expected is None and "--no-remote-delete" not in flags and output.count(self.DRY_DELETE) != queued:
+                    problems.append("permitted control did not reach all dry-run delete operations")
+                # Root/account metadata can be refreshed by startup. Check the
+                # complete synthetic rows and preserve all original identities.
+                synthetic_before = [row for row in before if row[1].startswith("E2E_W01_")]
+                synthetic_after = [row for row in after if row[1].startswith("E2E_W01_")]
+                identities_preserved = {(row[0], row[1]) for row in before} == {(row[0], row[1]) for row in after}
+                rows_preserved = synthetic_before == synthetic_after and identities_preserved
+                if not rows_preserved:
+                    problems.append("synthetic database rows or tracked identities changed")
+                if self._rows(seed_db) != seed_rows or not root.is_dir():
+                    problems.append("seed fixture changed")
+                details[label] = {"returncode": rc, "queued": batches, "counts": counts,
+                                  "attempts": attempts, "rows_preserved": rows_preserved,
+                                  "problems": problems}
+                if problems:
+                    failures.append(label + ": " + "; ".join(problems))
+            except (RuntimeError, sqlite3.Error, subprocess.TimeoutExpired, OSError) as error:
+                failures.append(f"{label}: {error}")
+            finally:
+                if (root / "protected").is_dir():
+                    shutil.rmtree(root / "protected")
+                # Fail closed if any synthetic path unexpectedly reappeared.
+                if not root.is_dir() or any(root.iterdir()):
+                    failures.append(f"{label}: unexpected local content after fixture run")
+                    break
+        # Use small genuine remote fixtures for the positive controls which
+        # cannot be demonstrated by synthetic IDs or dry-run output alone.
+        for label in ("real-block-force", "real-monitor-independent"):
+            if not context.should_run_scenario(self.case_id, label):
+                continue
+            details["executed_scenario_ids"].append(label)
+            try:
+                self._real_control(context, layout, root_name + "_" + label, label,
+                                   capture, artifacts, details)
+            except (RuntimeError, sqlite3.Error, subprocess.TimeoutExpired, OSError) as error:
+                failures.append(f"{label}: {error}")
+        if not details["executed_scenario_ids"]:
+            failures.append("No scenarios selected/executed")
+        metadata = layout.state_dir / "scenarios.json"
+        write_text_file(metadata, json.dumps(details, indent=2) + "\n")
+        artifacts.append(str(metadata))
+        if failures:
+            return self.fail_result(self.case_id, self.name, " | ".join(failures), artifacts, details)
+        return self.pass_result(self.case_id, self.name, artifacts, details)
+
+    def _real_control(self, context, layout, name, label, capture, artifacts, details):
+        sync_root = layout.work_dir / label / "syncroot"
+        root = sync_root / name
+        conf = layout.work_dir / label / "conf"
+        monitor_logs = layout.log_dir / label
+        monitor_logs.mkdir(parents=True, exist_ok=True)
+        payloads = {"anchor.txt": "W01 retained anchor\n"}
+        for folder, count in (("first", 5), ("second", 7)):
+            for n in range(count):
+                payloads[f"{folder}/{n}.txt"] = f"W01 {folder} {n}\n"
+        for rel, content in payloads.items():
+            write_text_file(root / rel, content)
+        context.prepare_minimal_config_dir(conf, self._build_config_text(sync_root, monitor_logs / "app-logs"))
+        common = [context.onedrive_bin, "--display-running-config", "--verbose", "--upload-only",
+                  "--confdir", str(conf)]
+        rc, _ = capture(label + "-seed", common + ["--sync", "--resync", "--resync-auth"])
+        if rc != 0:
+            raise RuntimeError(f"Real fixture seed exited {rc}")
+        db = conf / "items.sqlite3"
+        original = self._rows(db)
+        # Check that the subject DB contains only the real fixture tree plus
+        # its drive root, before permitting any real deletion.
+        fixture = [row for row in original if row[2] == name and row[4] == "dir"]
+        if len(fixture) != 1:
+            raise RuntimeError("Real fixture root missing from database")
+        drive, item_id = fixture[0][:2]
+        identities = {(drive, item_id)}
+        pending = [item_id]
+        while pending:
+            parent = pending.pop()
+            for row in original:
+                if row[0] == drive and row[8] == parent:
+                    identities.add((row[0], row[1]))
+                    if row[4] == "dir":
+                        pending.append(row[1])
+        if len(identities) != len(payloads) + 3 or any(
+            row[4] != "root" and (row[0], row[1]) not in identities for row in original
+        ) or any(row[4] == "root" and row[0] != drive for row in original):
+            raise RuntimeError("Real seed DB has unexpected content or missing fixture rows")
+
+        def verify(stage, retained):
+            # TC0024 already accounts for Graph deletion visibility lag. Use
+            # fresh verification state on retries, never the subject's DB.
+            for attempt in range(1, 7 if stage == "completed" else 2):
+                suffix = f"{stage}-{attempt}"
+                verify_root = layout.work_dir / label / ("verify-" + suffix)
+                verify_conf = layout.work_dir / label / ("conf-verify-" + suffix)
+                verify_root.mkdir(parents=True)
+                context.prepare_minimal_config_dir(verify_conf, f'sync_dir = "{verify_root}"\n')
+                verify_cmd = [context.onedrive_bin, "--display-running-config", "--verbose", "--sync",
+                              "--download-only", "--resync", "--resync-auth", "--single-directory", name,
+                              "--confdir", str(verify_conf)]
+                rc, _ = capture(label + "-verify-" + suffix, verify_cmd)
+                if rc != 0:
+                    raise RuntimeError(f"Independent verification {stage} exited {rc}")
+                observed = {p.relative_to(verify_root / name).as_posix(): p.read_bytes()
+                            for p in (verify_root / name).rglob("*") if p.is_file()}
+                expected_bytes = {rel: content.encode() for rel, content in retained.items()}
+                if any(observed.get(rel) != content for rel, content in expected_bytes.items()):
+                    raise RuntimeError(f"Missing or changed retained remote bytes: {stage}")
+                verified = self._rows(verify_conf / "items.sqlite3")
+                verified_ids = {(row[0], row[1]) for row in verified}
+                anchor_identities = {(row[0], row[1]) for row in original if row[2] == "anchor.txt"}
+                if not anchor_identities.issubset(verified_ids):
+                    raise RuntimeError(f"Retained remote anchor identity changed: {stage}")
+                if stage == "blocked":
+                    if observed != expected_bytes or not identities.issubset(verified_ids):
+                        raise RuntimeError("Remote fixture content or identities changed across blocked deletion")
+                    return
+                if observed == expected_bytes and not any(
+                    (verify_root / name / folder).exists() for folder in ("first", "second")
+                ):
+                    return
+                if attempt < 6:
+                    context.log(f"TC0024_AGGREGATE {label}: remote deletion not yet visible; retrying verification")
+                    time.sleep(20)
+            raise RuntimeError(f"Independent remote manifest verification failed: {stage}")
+
+        threshold = ["--classify-as-big-delete", "10"]
+        if label == "real-block-force":
+            shutil.rmtree(root / "first")
+            shutil.rmtree(root / "second")
+            for phase in ("blocked", "blocked-restart"):
+                rc, output = capture(label + "-" + phase, common + ["--sync"] + threshold)
+                if (rc != 77 or self.WARNING not in output or self.COUNT + "14" not in output
+                        or self.BATCH + "2" not in output or self.DELETE in output):
+                    raise RuntimeError(f"Real aggregate preflight failed in {phase}: exit {rc}")
+                current = self._rows(db)
+                if not identities.issubset({(row[0], row[1]) for row in current}):
+                    raise RuntimeError("Real tracked identities lost after blocked deletion")
+            verify("blocked", payloads)
+            rc, output = capture(label + "-force", common + ["--sync", "--force"] + threshold)
+            if rc != 0 or self.WARNING in output:
+                raise RuntimeError(f"Real forced acknowledgement failed: exit {rc}")
+        else:
+            stdout = monitor_logs / "monitor_stdout.log"
+            stderr = monitor_logs / "monitor_stderr.log"
+            artifacts.extend([str(stdout), str(stderr)])
+            process, ready = self._launch_monitor_process(context, common + ["--monitor"] + threshold, stdout, stderr)
+            monitor_details = {}
+            try:
+                if not ready:
+                    raise RuntimeError("Monitor did not complete initial sync")
+                for folder in ("first", "second"):
+                    offset = self._prepare_monitor_for_local_mutation(process, stdout, monitor_details)
+                    if process.poll() is not None or not monitor_details.get("monitor_ready_after_initial_sync"):
+                        raise RuntimeError("Monitor not ready for independent delete")
+                    shutil.rmtree(root / folder)
+                    if not self._wait_for_monitor_patterns(
+                        stdout, [f"Successfully deleted item from Microsoft OneDrive: {name}/{folder}"],
+                        timeout_seconds=120, start_offset=offset,
+                    ):
+                        raise RuntimeError(f"Monitor did not complete independent deletion of {folder}")
+                    if process.poll() is not None:
+                        raise RuntimeError(f"Monitor exited after independent deletion of {folder}")
+                if self.WARNING in self._read_stdout(stdout) or self.WARNING in self._read_stdout(stderr):
+                    raise RuntimeError("Independent monitor deletes incorrectly triggered aggregate safeguard")
+            finally:
+                self._shutdown_monitor_process(process, monitor_details)
+                details[label + "-monitor"] = monitor_details
+            if monitor_details.get("monitor_returncode") not in {0, 130}:
+                raise RuntimeError("Monitor did not shut down cleanly")
+        verify("completed", {"anchor.txt": payloads["anchor.txt"]})
+        details[label] = {"status": "pass", "remote_anchor_verified": True}
