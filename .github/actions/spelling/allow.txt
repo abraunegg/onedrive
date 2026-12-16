@@ -1,6 +1,7 @@
 #
 # Allowed words not found in configured dictionaries
 #
+aaafd
 AADSTS
 aarch
 abraunegg
@@ -59,6 +60,7 @@ beffdb
 bhref
 bindir
 bir
+bitfield
 bitfields
 bitmanip
 blargh
@@ -156,6 +158,7 @@ drwxrwxr
 dryrun
 DTime
 Dynu
+eab
 EContext
 edf
 eflag
@@ -164,6 +167,7 @@ eis
 ele
 endinaness
 enduml
+entra
 Entra
 envp
 eopkg
@@ -200,6 +204,7 @@ fgetattr
 fhandler
 flto
 fno
+followlocation
 forw
 fpstate
 fracsec
@@ -218,6 +223,7 @@ gerror
 getdir
 getenforce
 getxattr
+gfbdaa
 gfortran
 GFree
 Gibi
@@ -235,8 +241,10 @@ gshared
 gtk
 GVariant
 hdrs
+healthcheck
 hideonindex
 highlevel
+himmelblau
 hnsecs
 holdcnt
 hostport
@@ -528,6 +536,7 @@ qewrqwerwqer
 Qmark
 qpos
 Quadlet
+quadlet
 QWords
 qxor
 raf

@@ -54,6 +54,10 @@ __gshared bool exitHandlerTriggered = false;
 // Global flag to indicate file transfers are occurring
 __gshared bool fileTransferInProgress = false;
 
+// Application exit code used when large-delete protection requires explicit user authorisation.
+// Use the traditional EX_NOPERM status value so callers can prevent an automatic restart.
+const int EXIT_BIG_DELETE_DETECTED = 77;
+
 // Application exit code used when the local state requires a mandatory --resync.
 // Use the traditional EX_CONFIG status value so callers can distinguish it from a generic failure.
 const int EXIT_RESYNC_REQUIRED = 78;
@@ -2241,7 +2245,10 @@ bool hasLastModifiedByUserDisplayName(const ref JSONValue item) {
 
 // Check Intune JSON response for 'accessToken'
 bool hasAccessTokenData(const ref JSONValue item) {
-	return ("accessToken" in item) != null;
+	return (item.type == JSONType.object) &&
+		   (("accessToken" in item) != null) &&
+		   (item["accessToken"].type == JSONType.string) &&
+		   !strip(item["accessToken"].str).empty;
 }
 
 // Check Intune JSON response for 'account'
@@ -2251,7 +2258,13 @@ bool hasAccountData(const ref JSONValue item) {
 
 // Check Intune JSON response for 'expiresOn'
 bool hasExpiresOn(const ref JSONValue item) {
-	return ("expiresOn" in item) != null;
+	if (item.type != JSONType.object || ("expiresOn" in item) == null || item["expiresOn"].type != JSONType.integer) {
+		return false;
+	}
+	// Only reject values outside the representable SysTime range; preserve existing expiry policy.
+	long expiresOnSeconds = item["expiresOn"].integer / 1000;
+	return expiresOnSeconds >= (long.min / 10_000_000 - 62_135_596_800L) &&
+		   expiresOnSeconds <= (long.max / 10_000_000 - 62_135_596_800L);
 }
 
 // Resumable Download checks

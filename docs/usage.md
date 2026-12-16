@@ -69,7 +69,7 @@ Before reading this document, please ensure you are running application version 
     - [Choosing a systemd service](#choosing-a-systemd-service)
     - [Running OneDrive as a non-root user with a systemd system service](#running-onedrive-as-a-non-root-user-with-a-systemd-system-service)
     - [Running OneDrive with a systemd user service](#running-onedrive-with-a-systemd-user-service)
-    - [Microsoft Intune SSO and systemd startup](#microsoft-intune-sso-and-systemd-startup)
+    - [Broker-based SSO and systemd startup](#broker-based-sso-and-systemd-startup)
     - [OneDrive service running as root user via init.d](#onedrive-service-running-as-root-user-via-initd)
     - [OneDrive service running as a non-root user via runit (antiX, Devuan, Artix, Void)](#onedrive-service-running-as-a-non-root-user-via-runit-antix-devuan-artix-void)
   - [Running the systemd user service without login (lingering)](#running-the-systemd-user-service-without-login-lingering)
@@ -401,7 +401,7 @@ Please be aware that some organisations may require you to explicitly add this a
 
 This client supports the following methods to authenticate the application with Microsoft OneDrive:
 * Supports interactive browser-based authentication using OAuth2 and a redirect URI
-* Supports seamless Single Sign-On (SSO) via Intune using the Microsoft Identity Device Broker D-Bus interface
+* Supports seamless Single Sign-On (SSO) for Microsoft Entra ID accounts via a compatible Microsoft Identity Broker D-Bus interface, including Microsoft Intune and Himmelblau
 * Supports OAuth2 Device Authorisation Flow for Microsoft Entra ID accounts
 
 #### Interactive Authentication using OAuth2 and a redirect URI
@@ -653,36 +653,54 @@ If you are uncertain whether administrator approval is required in your environm
 >
 > Failure to configure both redirect URIs may result in authentication failures such as `AADSTS50011`.
 
-#### Single Sign-On (SSO) via Intune using the Microsoft Identity Device Broker 
+#### Single Sign-On (SSO) via a Microsoft Identity Broker-compatible D-Bus interface
+Microsoft Intune and [Himmelblau](https://himmelblau-idm.org/) are supported identity broker implementations for this authentication method on Linux. Both use the same configuration option, which retains its original name for backwards compatibility. Do not enable `use_device_auth` at the same time.
+
 To use this method of authentication, you must add the following configuration to your 'config' file:
 ```
 use_intune_sso = "true"
 ```
-The application checks for the required Microsoft Identity Broker D-Bus capability and can automatically activate the broker when it is registered but not already running. Broker availability does **not** guarantee that authentication is ready, particularly before graphical login. See [Microsoft Intune SSO and systemd startup](#microsoft-intune-sso-and-systemd-startup) for validated user-service, SSH-login, graphical-login and lingering behaviour. When the required capability is available, the following will be displayed:
+The application checks for the required Microsoft Identity Broker D-Bus capability and can automatically activate the broker when it is registered but not already running. Broker availability does **not** guarantee that authentication is ready, particularly before graphical login. See [Broker-based SSO and systemd startup](#broker-based-sso-and-systemd-startup) for validated user-service, SSH-login, graphical-login and lingering behaviour. When the required capability is available, the following will be displayed:
 ```
 ...
-Client has been configured to use Intune SSO via Microsoft Identity Broker dbus session - checking usage criteria
-Intune SSO via Microsoft Identity Broker dbus session usage criteria met - will attempt to authenticate via Intune
+Client has been configured to use Microsoft Entra ID SSO via a compatible D-Bus identity broker - checking usage criteria
+Microsoft Entra ID SSO usage criteria met - will attempt to authenticate via the D-Bus identity broker
 ...
 ```
-> [!IMPORTANT]
-> **Intune Authentication – Validated Component Versions**
-> 
-> | Component                 | Red Hat Enterprise Linux 9.8                  | Red Hat Enterprise Linux 10.2                  | Ubuntu 24.04                           | Ubuntu 26.04                              |
-> |:--------------------------|:----------------------------------------------|:-----------------------------------------------|:---------------------------------------|:------------------------------------------|
-> | Microsoft Edge            | microsoft-edge-stable-155.0.4283.45-1.x86_64 | microsoft-edge-stable-155.0.4283.45-1.x86_64  | microsoft-edge-stable 155.0.4283.45-1 | microsoft-edge-stable 155.0.4283.45-1     |
-> | Microsoft Identity Broker | microsoft-identity-broker-3.0.2-1.el9.x86_64 | microsoft-identity-broker-3.0.2-1.el10.x86_64 | microsoft-identity-broker 3.0.2-noble | microsoft-identity-broker 3.0.2-resolute  |
-> | Intune Portal             | intune-portal-1.2609.5-1.el9.x86_64          | intune-portal-1.2609.5-1.el10.x86_64          | intune-portal 1.2609.5-noble          | intune-portal 1.2609.5-resolute           |
-> | dbus                      | dbus-1.12.20-8.el9.x86_64                    | dbus-1.14.10-5.el10.x86_64                    | dbus 1.14.10-4ubuntu4.1               | dbus 1.16.2-2ubuntu4                      |
-> | dbus-broker               | dbus-broker-28-9.el9_8.x86_64                | dbus-broker-36-5.el10_2.x86_64                | not separately queried                | not separately queried                    |
->
-> Microsoft Intune integration was tested and validated with `onedrive v2.5.11-63-g47c9a3c` using the above distributions and package versions on: **13 October 2026**
->
-> On all four platforms, the client detected the Microsoft Identity Broker D-Bus session, confirmed that the Intune SSO usage criteria were met, authenticated successfully, and operated correctly against Microsoft OneDrive.
+
+**Intune Authentication – Validated Component Versions**
+ 
+| Component                 | Red Hat Enterprise Linux 9.9                 | Red Hat Enterprise Linux 10.3                 | Ubuntu 24.04.5                        | Ubuntu 26.04.1                           |
+| :------------------------ | :------------------------------------------- | :-------------------------------------------- | :------------------------------------ | :--------------------------------------- |
+| Microsoft Edge            | microsoft-edge-stable-158.0.4370.45-1.x86_64 | microsoft-edge-stable-158.0.4370.45-1.x86_64  | microsoft-edge-stable 158.0.4370.45-1 | microsoft-edge-stable 158.0.4370.45-1    |
+| Microsoft Identity Broker | microsoft-identity-broker-3.0.2-1.el9.x86_64 | microsoft-identity-broker-3.0.2-1.el10.x86_64 | microsoft-identity-broker 3.0.2-noble | microsoft-identity-broker 3.0.2-resolute |
+| Intune Portal             | intune-portal-1.2610.8-1.el9.x86_64          | intune-portal-1.2610.8-1.el10.x86_64          | intune-portal 1.2610.8-noble          | intune-portal 1.2610.8-resolute          |
+| dbus                      | dbus-1.12.20-10.el9.x86_64                   | dbus-1.14.10-6.el10.x86_64                    | dbus 1.14.10-4ubuntu4.1               | dbus 1.16.2-2ubuntu4                     |
+| dbus-broker               | dbus-broker-28-10.el9_9.x86_64               | dbus-broker-36-5.el10_3.x86_64                | Not installed                         | Not installed                            |
+
+Microsoft Intune integration was tested and validated with `onedrive v2.5.12-35-gfbdaa75` using the above distributions and package versions on: **3 December 2026**
+
+On all four platforms, the client detected the Microsoft Identity Broker D-Bus session, confirmed that the Intune SSO usage criteria were met, authenticated successfully, and operated correctly against Microsoft OneDrive.
 
 > [!IMPORTANT]
 > The installation and configuration of Microsoft Intune for your platform is beyond the scope of this documentation.
 
+**Himmelblau Authentication – Validated Environment**
+
+| Component | Validated configuration |
+|---|---|
+| Operating system | Ubuntu 24.04.5 LTS (Linux 7.0.0-44-generic) |
+| Himmelblau | 4.0.10, built from upstream `stable-4.x` (commit `7e00a6f50878b837d2630eab8e272aaafd19c4a4`) |
+| Desktop session | GNOME / Wayland |
+| Hardware or virtual TPM | Not present in the tested environment |
+| Microsoft Intune Portal and Microsoft Identity Broker packages | Not installed |
+
+Himmelblau integration was tested and validated with `onedrive v2.5.12-34-g1f1c93b` using the above distribution and application version on: **4 December 2026**
+
+> [!IMPORTANT]
+> The installation and configuration of Himmelblau, including its identity broker (`himmelblau-broker`), device enrolment and Conditional Access requirements, are beyond the scope of this documentation. Refer to the upstream Himmelblau documentation for assistance.
+>
+> Microsoft Intune Portal and Microsoft's Identity Broker are not required when using Himmelblau. The two identity broker implementations should not be installed together.
 
 #### OAuth2 Device Authorisation Flow for Microsoft Entra ID accounts
 To use this method of authentication, you must add the following configuration to your 'config' file:
@@ -2354,11 +2372,11 @@ The client provides two different systemd units. **Select one service type for e
 
 | Environment | Recommended service | How it runs |
 |---|---|---|
-| Graphical desktop, desktop notifications or Microsoft Intune SSO | **User service:** `onedrive.service` | Managed by the user's systemd manager; may start at graphical or SSH login, or at boot with lingering |
-| Headless server using previously configured, non-Intune authentication | **System service:** `onedrive@<username>.service` | Managed by the system manager; runs under the specified non-root Linux account independently of login |
+| Graphical desktop, desktop notifications or broker-based SSO | **User service:** `onedrive.service` | Managed by the user's systemd manager; may start at graphical or SSH login, or at boot with lingering |
+| Headless server using previously configured, non-broker authentication | **System service:** `onedrive@<username>.service` | Managed by the system manager; runs under the specified non-root Linux account independently of login |
 | Headless environment requiring a persistent systemd user service | **User service with lingering**, where appropriate | Starts the user manager at boot; does not create a graphical desktop session |
 
-The system service does not automatically inherit a user's graphical-session environment or user D-Bus context. It is therefore **not recommended for Microsoft Intune SSO or GUI notifications**. For Intune SSO, use the user service and see [Microsoft Intune SSO and systemd startup](#microsoft-intune-sso-and-systemd-startup).
+The system service does not automatically inherit a user's graphical-session environment or user D-Bus context. It is therefore **not recommended for broker-based SSO or GUI notifications**. For broker-based SSO, use the user service and see [Broker-based SSO and systemd startup](#broker-based-sso-and-systemd-startup).
 
 > [!IMPORTANT]
 > Never run a system-level and user-level OneDrive service simultaneously against the same configuration, item database or synchronisation directory. Stop and disable the existing service before switching. Normal service operation should use a non-root account; running OneDrive as root can create root-owned synchronised files.
@@ -2368,7 +2386,7 @@ The system service does not automatically inherit a user's graphical-session env
 
 #### Running OneDrive as a non-root user with a systemd system service
 
-This option suits headless or unattended systems using an already-authorised OneDrive configuration **without a requirement for Microsoft Intune SSO or desktop notifications**.
+This option suits headless or unattended systems using an already-authorised OneDrive configuration **without a requirement for broker-based SSO or desktop notifications**.
 
 1. Sign in as the intended non-root Linux account, complete the initial authorisation and verify that a standalone synchronisation works:
 
@@ -2393,7 +2411,7 @@ The system service uses the selected account but starts independently of that us
 
 #### Running OneDrive with a systemd user service
 
-**Recommended for normal graphical desktop use**, including desktop notifications and Microsoft Intune SSO. This procedure also works on current RHEL distributions when the systemd user unit is installed correctly; `systemctl --user` is **not** exclusive to Ubuntu, Fedora or other desktop-focused distributions.
+**Recommended for normal graphical desktop use**, including desktop notifications and broker-based SSO. This procedure also works on current RHEL distributions when the systemd user unit is installed correctly; `systemctl --user` is **not** exclusive to Ubuntu, Fedora or other desktop-focused distributions.
 
 1. Log into the graphical desktop as the user who will run OneDrive. Complete initial authorisation and verify that synchronisation works.
 2. Stop and disable any existing system-level `onedrive@<username>.service` instance using the same configuration:
@@ -2415,7 +2433,7 @@ The system service uses the selected account but starts independently of that us
    journalctl --user -u onedrive.service -f
    ```
 
-Without lingering, the user service starts when the **systemd user manager** starts, which may happen following an **SSH login as well as graphical login**. This does not imply that a graphical desktop or Microsoft Identity Broker authentication is already available. The user manager normally stops after the user's last login session ends unless lingering is enabled.
+Without lingering, the user service starts when the **systemd user manager** starts, which may happen following an **SSH login as well as graphical login**. This does not imply that a graphical desktop or identity broker authentication is already available. The user manager normally stops after the user's last login session ends unless lingering is enabled.
 
 > [!TIP]
 > **Troubleshooting `systemctl --user` and missing XDG/D-Bus environment variables**
@@ -2445,16 +2463,16 @@ Without lingering, the user service starts when the **systemd user manager** sta
 >
 > If this resolves the issue, review how the login session initialises its environment (including `pam_systemd`, where applicable). On a system where this is an established, environment-specific requirement, the exports may be added to the relevant interactive shell startup file, such as `~/.bashrc`, but **not as a blanket recommendation**. Re-login to test persistent changes. Do not use these variables to connect as root to another user's D-Bus socket.
 >
-> **Important:** these exports do not create a missing user manager or D-Bus socket, and do not provide a graphical desktop session or make Microsoft Identity Broker authentication available before GUI login. If `/run/user/$(id -u)/bus` does not exist, investigate user-manager and PAM login-session startup instead of merely exporting the variables.
+> **Important:** these exports do not create a missing user manager or D-Bus socket, and do not provide a graphical desktop session or make identity broker authentication available before GUI login. If `/run/user/$(id -u)/bus` does not exist, investigate user-manager and PAM login-session startup instead of merely exporting the variables.
 
 > [!NOTE]
 > **Legacy Raspberry Pi and other minimal installations:** Historical troubleshooting reports described systems where a root-owned user service or its XDG environment did not survive reboot reliably. Where a genuine boot-time, non-interactive service is required, the **system-level** `onedrive@<username>.service` described above is an alternative because it is managed by the system manager rather than a root user-manager session. An older workaround copied or linked configuration from `/home/root/.config/onedrive` to `/root/.config/onedrive`; do **not** assume that `/home/root` exists or that such a link is needed. Use the correct configuration for the account that will run OneDrive, and prefer a normal non-root account to avoid root-owned synchronised files.
 
-#### Microsoft Intune SSO and systemd startup
+#### Broker-based SSO and systemd startup
 
-When `use_intune_sso = "true"`, OneDrive communicates with Microsoft Identity Broker over the **user D-Bus**. The broker can be registered as `com.microsoft.identity.broker1` and marked **`(activatable)`** even when no broker process is running. The client can request automatic broker activation; **D-Bus activation or ownership alone does not establish authentication readiness**.
+When `use_intune_sso = "true"`, OneDrive communicates with a compatible Microsoft Identity Broker implementation over the **user D-Bus**. The broker can be registered as `com.microsoft.identity.broker1` and marked **`(activatable)`** even when no broker process is running. The client can request automatic broker activation; **D-Bus activation or ownership alone does not establish authentication readiness**.
 
-On **Ubuntu 24.04, Ubuntu 26.04, RHEL 9.8 and RHEL 10.2**, the following startup and recovery behaviour was validated with the updated client in October 2026:
+On **Ubuntu 24.04, Ubuntu 26.04, RHEL 9.8 and RHEL 10.2**, the following Microsoft Intune startup and recovery behaviour was validated with the updated client in October 2026:
 
 | Startup condition | Observed Intune SSO behaviour |
 |---|---|
@@ -2466,10 +2484,10 @@ On **Ubuntu 24.04, Ubuntu 26.04, RHEL 9.8 and RHEL 10.2**, the following startup
 
 The supplied user unit uses `Restart=on-failure` and `RestartSec=3`, with a 15-second `ExecStartPre` delay. Authentication failures can therefore generate **repeated failed attempts and restarts** until the graphical environment is ready. This is observed recovery behaviour, **not a guarantee of endless retries**: systemd start limits, a different unit configuration and `RestartPreventExitStatus=78` can alter restarting.
 
-**Recommended configuration:** for desktop users authenticating through Microsoft Intune SSO, use `systemctl --user enable --now onedrive.service` and ordinarily leave lingering disabled. Enabling lingering **does not make Intune SSO work before graphical login**; it allows the user manager and OneDrive to start earlier. A system service should not be presented as a substitute for a functioning graphical-session broker.
+**Recommended configuration:** for desktop users authenticating through broker-based SSO, use `systemctl --user enable --now onedrive.service` and ordinarily leave lingering disabled. Enabling lingering **does not establish broker authentication readiness before graphical login**; it allows the user manager and OneDrive to start earlier. A system service should not be presented as a substitute for a functioning graphical-session broker.
 
 > [!NOTE]
-> These observations describe the four tested operating-system environments and their installed Microsoft Identity Broker configurations. They do not establish a universal requirement for every Linux distribution or broker version. Whether token renewal continues after graphical logout was not validated by the startup/recovery tests.
+> These observations describe the four tested operating-system environments and their installed Microsoft Identity Broker configurations. They do not establish a universal requirement for every Linux distribution or broker version. Whether token renewal continues after graphical logout was not validated by the startup/recovery tests. The Microsoft Intune startup/recovery matrix has not been independently repeated with Himmelblau.
 
 #### OneDrive service running as root user via init.d
 ```text
@@ -2562,7 +2580,7 @@ sudo loginctl disable-linger "$(whoami)"
 ```
 
 > [!IMPORTANT]
-> Lingering **does not create a graphical session** and does not make Microsoft Identity Broker authentication or desktop notifications available before graphical login. In the four tested Intune SSO environments, OneDrive repeatedly failed authentication before graphical login and recovered automatically after graphical login through the supplied user unit's restart policy. For Intune SSO desktop use, lingering is generally unnecessary.
+> Lingering **does not create a graphical session** and does not itself make identity broker authentication or desktop notifications available before graphical login. In the four tested Intune SSO environments, OneDrive repeatedly failed authentication before graphical login and recovered automatically after graphical login through the supplied user unit's restart policy. For broker-based SSO desktop use, lingering is generally unnecessary.
 
 ### How to access Microsoft OneDrive service through a proxy
 If you have a requirement to run the client through a proxy, there are a couple of ways to achieve this:

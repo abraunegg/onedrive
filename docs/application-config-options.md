@@ -1369,7 +1369,7 @@ _**CLI Option Use:**_ *None - this is a config file option only*
 > This option is fully supported for Microsoft Entra ID (Work/School) accounts. For personal Microsoft accounts (e.g., @outlook.com or @hotmail.com), this method of authentication is not supported. Please use the interactive interactive authentication method (default) to authenticate this application.
 
 ### use_intune_sso
-_**Description:**_ Enable this option to authenticate using Intune Single Sign-On (SSO) via the Microsoft Identity Device Broker over D-Bus. This method is suitable for environments where the system is Intune-enrolled and allows seamless token retrieval without requiring browser interaction.
+_**Description:**_ Enable this option to authenticate using Microsoft Entra ID Single Sign-On (SSO) via a compatible Microsoft Identity Broker D-Bus interface. Supported identity broker implementations include Microsoft Intune and Himmelblau. This method allows seamless access token retrieval from an appropriately configured identity broker without requiring separate browser-based OneDrive authentication. The configuration option retains its original name for backwards compatibility and cannot be used together with `use_device_auth`.
 
 _**Value Type:**_ Boolean
 
@@ -1380,7 +1380,7 @@ _**Config Example:**_ `use_intune_sso = "false"` or `use_intune_sso = "true"`
 _**CLI Option Use:**_ *None - this is a config file option only*
 
 > [!NOTE]
-> The installation and configuration of Intune for your platform is beyond the scope of this documentation.
+> The installation and configuration of Microsoft Intune or Himmelblau for your platform is beyond the scope of this documentation. Refer to the [application usage documentation](usage.md#single-sign-on-sso-via-a-microsoft-identity-broker-compatible-d-bus-interface) for validated environments and configuration requirements.
 
 ### use_recycle_bin
 _**Description:**_ This configuration option controls the application function to move online deleted files to a 'Recycle Bin' on your system. This allows you to review online deleted data manually before this is purged from your actual system.

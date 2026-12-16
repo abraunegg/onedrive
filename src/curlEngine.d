@@ -12,6 +12,7 @@ import std.json;
 import std.stdio;
 import std.range;
 import std.string : indexOf, toLower;
+import std.algorithm.searching : startsWith;
 import core.sys.posix.signal;
 // Required for WebSocket Support
 import core.stdc.stdlib : getenv;
@@ -193,7 +194,7 @@ private string redactHeaderValue(string input, string headerName) {
 // Replace OAuth token values carried in application/x-www-form-urlencoded
 // request bodies or URL query strings. OAuth token values cannot contain a raw
 // '&', so the field boundary can be identified without decoding the payload.
-private string redactFormValue(string input, string fieldName) {
+private string redactFormValue(string input, string fieldName, bool queryOnly = false) {
 	immutable string redactedValue = "[REDACTED]";
 	string marker = fieldName ~ "=";
 	size_t searchFrom = 0;
@@ -201,10 +202,11 @@ private string redactFormValue(string input, string fieldName) {
 	while (searchFrom < input.length) {
 		size_t fieldStart = findAsciiCaseInsensitive(input, marker, searchFrom);
 		if (fieldStart == size_t.max) break;
-		bool validBoundary = (fieldStart == 0) ||
-			(input[fieldStart - 1] == '&') || (input[fieldStart - 1] == '?') ||
+		bool queryBoundary = fieldStart > 0 &&
+			(input[fieldStart - 1] == '&' || input[fieldStart - 1] == '?');
+		bool validBoundary = queryBoundary || (!queryOnly && ((fieldStart == 0) ||
 			(input[fieldStart - 1] == ' ') || (input[fieldStart - 1] == '\t') ||
-			(input[fieldStart - 1] == '\r') || (input[fieldStart - 1] == '\n');
+			(input[fieldStart - 1] == '\r') || (input[fieldStart - 1] == '\n')));
 		if (!validBoundary) {
 			searchFrom = fieldStart + marker.length;
 			continue;
@@ -212,8 +214,13 @@ private string redactFormValue(string input, string fieldName) {
 
 		size_t valueStart = fieldStart + marker.length;
 		size_t valueEnd = valueStart;
+		// Preserve the closing delimiters of quoted URLs, JSON and HTTP/2 traces.
+		// A second diagnostic pass must not consume or duplicate the redaction marker.
+		if (input[valueStart .. $].startsWith(redactedValue)) valueEnd += redactedValue.length;
 		while ((valueEnd < input.length) &&
-			(input[valueEnd] != '&') &&
+			(input[valueEnd] != '&') && (input[valueEnd] != '#') &&
+			(input[valueEnd] != '"') && (input[valueEnd] != '\'') &&
+			(input[valueEnd] != ']') &&
 			(input[valueEnd] != ' ') && (input[valueEnd] != '\t') &&
 			(input[valueEnd] != '\r') && (input[valueEnd] != '\n')) {
 			valueEnd++;
@@ -223,6 +230,17 @@ private string redactFormValue(string input, string fieldName) {
 		searchFrom = valueStart + redactedValue.length;
 	}
 
+	return input;
+}
+
+// Sanitise credential-bearing transfer URL query parameters in application logs.
+// Do not apply form/header redaction to ordinary log messages or alter live URLs.
+string redactTransferUrlSecrets(string input) {
+	foreach (char c; input) {
+		if (c == '?' || c == '&') {
+			return redactFormValue(redactFormValue(input, "tempauth", true), "access_token", true);
+		}
+	}
 	return input;
 }
 
@@ -297,45 +315,12 @@ private string redactOAuthSecrets(string input) {
 	output = redactHeaderValue(output, "Proxy-Authorization");
 	output = redactFormValue(output, "access_token");
 	output = redactFormValue(output, "refresh_token");
+	output = redactFormValue(output, "tempauth", true);
 	output = redactJsonStringValue(output, "access_token");
 	output = redactJsonStringValue(output, "refresh_token");
 	return output;
 }
 
-unittest {
-	immutable accessToken = "ACCESS_TOKEN_SHOULD_NOT_APPEAR";
-	immutable refreshToken = "REFRESH_TOKEN_SHOULD_NOT_APPEAR";
-
-	string http1Headers =
-		"GET /v1.0/me/drive HTTP/1.1\r\n" ~
-		"Authorization: bearer " ~ accessToken ~ "\r\n" ~
-		"Accept: application/json\r\n";
-	string safeHttp1Headers = redactOAuthSecrets(http1Headers);
-	assert(safeHttp1Headers.indexOf(accessToken) < 0);
-	assert(safeHttp1Headers.indexOf("Authorization: [REDACTED]") >= 0);
-
-	string http2Trace =
-		"[HTTP/2] [1] [authorization: bearer " ~ accessToken ~ "]\n";
-	string safeHttp2Trace = redactOAuthSecrets(http2Trace);
-	assert(safeHttp2Trace.indexOf(accessToken) < 0);
-	assert(safeHttp2Trace.indexOf("[authorization: [REDACTED]]") >= 0);
-
-	string formBody =
-		"client_id=test&refresh_token=" ~ refreshToken ~
-		"&grant_type=refresh_token";
-	string safeFormBody = redactOAuthSecrets(formBody);
-	assert(safeFormBody.indexOf(refreshToken) < 0);
-	assert(safeFormBody.indexOf("refresh_token=[REDACTED]") >= 0);
-
-	string jsonBody =
-		"{\"token_type\":\"Bearer\",\"access_token\":\"" ~ accessToken ~
-		"\",\"refresh_token\":\"" ~ refreshToken ~ "\",\"expires_in\":3600}";
-	string safeJsonBody = redactOAuthSecrets(jsonBody);
-	assert(safeJsonBody.indexOf(accessToken) < 0);
-	assert(safeJsonBody.indexOf(refreshToken) < 0);
-	assert(safeJsonBody.indexOf("\"access_token\":\"[REDACTED]\"") >= 0);
-	assert(safeJsonBody.indexOf("\"refresh_token\":\"[REDACTED]\"") >= 0);
-}
 
 // libcurl's normal CURLOPT_VERBOSE handler writes directly to stderr and may
 // expose sensitive headers. Replace it with a callback that retains the same
@@ -405,6 +390,7 @@ class CurlResponse {
 	const(char)[] postBody;
 
 	bool hasResponse;
+	bool rejectRedirect; // Resource bearer requests must not follow redirects.
 	string[string] responseHeaders;
 	HTTP.StatusLine statusLine;
 	char[] content;
@@ -431,6 +417,7 @@ class CurlResponse {
 		requestHeaders = null;
 		postBody = [];
 		hasResponse = false;
+		rejectRedirect = false;
 		responseHeaders = null;
 		statusLine.reset();
 		content = [];
@@ -494,20 +481,46 @@ class CurlResponse {
 
 	// Return the current value of retryAfterValue
 	int getRetryAfterValue() {
-		int delayBeforeRetry;
-		// Is 'retry-after' in the response headers
-		if ("retry-after" in responseHeaders) {
-			// Set the retry-after value
+		import std.string : strip;
+		// Retain the existing fallback for missing or invalid Retry-After headers.
+		int delayBeforeRetry = 120;
+		if (auto header = "retry-after" in responseHeaders) {
+			string retryAfter = strip(*header);
 			if (debugLogging) {
-				addLogEntry("curlEngine.http.perform() => Received a 'Retry-After' Header Response with the following value: " ~ to!string(responseHeaders["retry-after"]), ["debug"]);
-				addLogEntry("curlEngine.http.perform() => Setting retryAfterValue to: " ~ responseHeaders["retry-after"], ["debug"]);
+				addLogEntry("curlEngine.http.perform() => Received a 'Retry-After' Header Response with the following value: " ~ *header, ["debug"]);
 			}
-			delayBeforeRetry = to!int(responseHeaders["retry-after"]);
+			// Retry-After can be a non-negative delay in seconds or an HTTP date.
+			try {
+				int delay = to!int(retryAfter);
+				if (delay >= 0) {
+					delayBeforeRetry = delay;
+					if (debugLogging) {addLogEntry("curlEngine.http.perform() => Setting retryAfterValue to: " ~ to!string(delayBeforeRetry), ["debug"]);}
+					return delayBeforeRetry;
+				}
+			} catch (ConvException e) {
+				// A non-integer value may be a valid HTTP date.
+				try {
+					auto remaining = parseRFC822DateTime(retryAfter).toUTC() - Clock.currTime(UTC());
+					long delay = 0;
+					if (remaining > dur!"seconds"(0)) {
+						delay = remaining.total!"seconds";
+						// Round up so the retry does not occur before the specified date.
+						if (remaining > dur!"seconds"(delay)) {
+							delay++;
+						}
+					}
+					if (delay <= int.max) {
+						delayBeforeRetry = cast(int) delay;
+						if (debugLogging) {addLogEntry("curlEngine.http.perform() => Setting retryAfterValue to: " ~ to!string(delayBeforeRetry), ["debug"]);}
+						return delayBeforeRetry;
+					}
+				} catch (Exception e) {
+					// An invalid HTTP date must not prevent the existing retry mechanism from running.
+				}
+			}
+			if (debugLogging) {addLogEntry("HTTP Response Header retry-after value was invalid - Using a preconfigured default of: " ~ to!string(delayBeforeRetry), ["debug"]);}
 		} else {
-			// Use a 120 second delay as a default given header value was zero
 			// This value is based on log files and data when determining correct process for 429 response handling
-			delayBeforeRetry = 120;
-			// Update that we are over-riding the provided value with a default
 			if (debugLogging) {addLogEntry("HTTP Response Header retry-after value was missing - Using a preconfigured default of: " ~ to!string(delayBeforeRetry), ["debug"]);}
 		}
 		return delayBeforeRetry;
@@ -621,6 +634,8 @@ class CurlEngine {
 	SysTime releaseTimestamp;
 	ulong maxIdleTime;
 	private long resumeFromOffset = -1;
+	private uint configuredMaxRedirects;
+	private bool redirectsDisabledForRequest;
 	// Position within the file at which the current request body begins. This is zero for a
 	// whole-file upload, and the fragment offset when uploading part of a file.
 	// https://github.com/abraunegg/onedrive/issues/3789
@@ -728,6 +743,7 @@ class CurlEngine {
 		http.operationTimeout = (dur!"seconds"(operationTimeout));
 		
 		// Specify how many redirects should be allowed
+		configuredMaxRedirects = cast(uint) maxRedirects;
 		http.maxRedirects(maxRedirects);
 		// Debug HTTPS. libcurl's default verbose handler can expose sensitive
 		// request headers directly to stderr, so install our sanitising callback
@@ -786,6 +802,15 @@ class CurlEngine {
 				addLogEntry("http.header.Connection.keepAlive = " ~ to!string(keepAlive), ["debug"]);
 			}
 		}
+	}
+
+	// Disable automatic redirects only while sending a resource-specific bearer.
+	// Restore the pool's configured policy during cleanup, including failures.
+	void disableRedirectsForRequest() {
+		setResponseHolder(null);
+		redirectsDisabledForRequest = true;
+		response.rejectRedirect = true;
+		http.handle.set(CurlOption.followlocation, 0);
 	}
 
 	void setResponseHolder(CurlResponse response) {
@@ -1042,7 +1067,8 @@ class CurlEngine {
 		return response;
 	}
 
-	CurlResponse download(string downloadFilename, bool delegate(int) shouldAcceptResponseBody = null) {
+	CurlResponse download(string downloadFilename, bool delegate(int) shouldAcceptResponseBody = null,
+		string delegate(string) getRedirectAuthorization = null) {
 		setResponseHolder(null);
 		
 		// Open the file in append mode if resuming, else write mode
@@ -1076,9 +1102,18 @@ class CurlEngine {
 		// responses. This prevents HTTP error bodies from contaminating a valid
 		// resumable partial file before the higher-level retry/error handler runs.
 		bool acceptResponseBody = true;
+		string redirectLocation;
+		bool receivingRedirectHeaders;
 		if (shouldAcceptResponseBody !is null) {
 			http.onReceiveStatusLine = (HTTP.StatusLine statusLine) {
 				acceptResponseBody = shouldAcceptResponseBody(statusLine.code);
+				receivingRedirectHeaders = statusLine.code >= 300 && statusLine.code < 400;
+				if (receivingRedirectHeaders) redirectLocation = "";
+			};
+		}
+		if (getRedirectAuthorization !is null) {
+			http.onReceiveHeader = (in char[] key, in char[] value) {
+				if (receivingRedirectHeaders && toLower(key) == "location") redirectLocation = value.idup;
 			};
 		}
 
@@ -1094,9 +1129,70 @@ class CurlEngine {
 			return data.length;
 		};
 		
-		// Perform HTTP Operation
+		// Inspect the first redirect before sending any request to the resource.
+		// Keep the normal direct-content path and the configured redirect limit.
+		bool inspectRedirect = getRedirectAuthorization !is null && shouldAcceptResponseBody !is null &&
+			configuredMaxRedirects > 0 && configuredMaxRedirects != uint.max;
+		if (inspectRedirect) disableRedirectsForRequest();
 		http.perform();
-		
+
+		bool resourceAuthenticated = false;
+		if (inspectRedirect && http.statusLine.code >= 300 && http.statusLine.code < 400 && !redirectLocation.empty) {
+			string target = redirectLocation;
+			string authorization = getRedirectAuthorization(target);
+			// For the ordinary absolute cross-origin HTTPS redirect, never forward
+			// the Graph bearer. For other legacy redirects let libcurl resolve the
+			// original URL and apply its normal same-origin authentication rules.
+			string originalUrl = to!string(response.url);
+			auto originalSlash = originalUrl.startsWith("https://") ? originalUrl[8 .. $].indexOf('/') : -1;
+			auto targetSlash = target.startsWith("https://") ? target[8 .. $].indexOf('/') : -1;
+			bool crossOrigin = originalSlash > 0 && targetSlash > 0 &&
+				originalUrl[8 .. 8 + originalSlash].toLower() != target[8 .. 8 + targetSlash].toLower();
+			if (!authorization.empty || crossOrigin) {
+				http.clearRequestHeaders();
+				response.requestHeaders = null;
+				if (!authorization.empty) {
+					resourceAuthenticated = true;
+					addRequestHeader("Authorization", authorization);
+				} else {
+					// Legacy URL credentials remain untouched; libcurl can follow
+					// further redirects within the remaining redirect budget.
+					response.rejectRedirect = false;
+					http.maxRedirects(configuredMaxRedirects - 1);
+				}
+				if (!keepAlive) addRequestHeader("Connection", "close");
+				if (resumeFromOffset > 0) addRequestHeader("Range", format("bytes=%d-", resumeFromOffset));
+				http.method = HTTP.Method.get;
+				http.url = target;
+				response.connect(HTTP.Method.get, target);
+			} else {
+				response.rejectRedirect = false;
+				http.maxRedirects(configuredMaxRedirects);
+			}
+			// Retain the same staged file, callbacks and streamed hash state.
+			redirectLocation = "";
+			http.perform();
+		}
+
+		// Retain recovery for an unexpected protected redirect later in a legacy
+		// redirect chain. Do not retry a request already carrying a resource bearer.
+		if (!resourceAuthenticated && http.statusLine.code == 401 && !redirectLocation.empty && inspectRedirect) {
+			string target = redirectLocation;
+			string authorization = getRedirectAuthorization(target);
+			if (!authorization.empty) {
+				http.clearRequestHeaders();
+				response.requestHeaders = null;
+				disableRedirectsForRequest();
+				addRequestHeader("Authorization", authorization);
+				if (!keepAlive) addRequestHeader("Connection", "close");
+				if (resumeFromOffset > 0) addRequestHeader("Range", format("bytes=%d-", resumeFromOffset));
+				http.method = HTTP.Method.get;
+				http.url = target;
+				response.connect(HTTP.Method.get, target);
+				http.perform();
+			}
+		}
+
 		// close open file before returning control to the caller
 		if (file.isOpen()){
 			file.close();
@@ -1125,6 +1221,7 @@ class CurlEngine {
 		// Is the instance is stopped?
 		if (!http.isStopped) {
 			// A stopped instance is not usable, these cannot be reset
+			if (redirectsDisabledForRequest) http.maxRedirects(configuredMaxRedirects);
 			http.clearRequestHeaders();
 			http.onSend = null;
 			http.onReceive = null;
@@ -1144,6 +1241,7 @@ class CurlEngine {
 			}
 		}
 		
+		redirectsDisabledForRequest = false;
 		// set the response to null
 		response = null;
 

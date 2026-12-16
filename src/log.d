@@ -16,6 +16,7 @@ import std.conv;
 
 // What other modules that we have created do we need to import?
 import util;
+import curlEngine : redactTransferUrlSecrets;
 
 version(Notifications) {
 	import dnotify;
@@ -277,6 +278,8 @@ void shutdownLogging() {
 
 // Function to add a log entry with multiple levels
 void addLogEntry(string message = "", string[] levels = ["info"]) {
+	// Redact URL credentials before buffering, notification or fallback stderr output.
+	message = redactTransferUrlSecrets(message);
 	auto lb = logBuffer;
 	// we can only add a log line if we are running ...
 	if ((lb !is null) && isRunning) {

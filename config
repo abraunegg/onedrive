@@ -224,7 +224,7 @@
 ## Authenticate using the Microsoft OAuth2 Device Authorisation Flow
 #use_device_auth = "false"
 
-## Single Sign-On (SSO) via Intune using the Microsoft Identity Device Broker
+## Microsoft Entra ID Single Sign-On (SSO) via a compatible D-Bus identity broker (Microsoft Intune or Himmelblau)
 #use_intune_sso = "false"
 
 ## This configuration option controls the application function to move online deleted files to a 'Recycle Bin' on your system.
