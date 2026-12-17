@@ -39,6 +39,8 @@ artix
 ASCIIHTML
 ASpurious
 AThings
+atim
+atimespec
 attrnamespace
 aufxw
 aur
@@ -113,6 +115,8 @@ cpticks
 credentialled
 crt
 Cstrip
+ctim
+ctimespec
 ctl
 ctls
 curlws
@@ -306,6 +310,7 @@ ldl
 ldmd
 letsencrypt
 lgdk
+lgetxattr
 lgio
 lglib
 lgobject
@@ -659,6 +664,7 @@ stbuf
 stdc
 stdint
 stringof
+stringv
 Stringz
 structsize
 subobject
@@ -753,6 +759,7 @@ writefln
 writepage
 wrt
 wtf
+xattrs
 xbel
 xca
 xcbac

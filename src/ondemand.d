@@ -640,7 +640,6 @@ public:
             return true;
         }
         throw new FuseException(savedErrno);
-        return false;
     }
 }
 
