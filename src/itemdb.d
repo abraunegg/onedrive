@@ -12,6 +12,9 @@ import core.stdc.stdlib;
 import std.json;
 import std.conv;
 import std.traits : EnumMembers;
+version (OnDemand) {
+	import core.sync.mutex : Mutex;
+}
 
 // What other modules that we have created do we need to import?
 import sqlite;
@@ -25,6 +28,14 @@ enum ItemType {
 	remote,
 	root,
 	unknown
+}
+
+// Stable local file residency, independent of the existing syncStatus flag.
+// Unknown is also the default for directories and unclassified file records.
+enum HydrationState : int {
+	unknown = 0,
+	hydrated = 1,
+	cloudOnly = 2
 }
 
 // Keep the physical item table column order in one place.
@@ -51,7 +62,8 @@ private enum ItemDatabaseColumn : size_t {
 	syncStatus,
 	size,
 	relocDriveId,
-	relocParentId
+	relocParentId,
+	hydrationState
 }
 
 // Derived from the actual enum members above; the enum contains only real database columns.
@@ -78,6 +90,7 @@ struct Item {
 	string   size;
 	string   relocDriveId;
 	string   relocParentId;
+	HydrationState hydrationState = HydrationState.unknown;
 }
 
 // Minimal database projection used only to walk a subtree for native Full Scan
@@ -225,7 +238,7 @@ Item makeDatabaseItem(JSONValue driveItem) {
 final class ItemDatabase {
 	// Increment when the stored item database schema or tracked-state semantics
 	// require existing database state to be rebuilt.
-	immutable int itemDatabaseVersion = 19;
+	immutable int itemDatabaseVersion = 20;
 
 	Database db;
 	string insertItemStmt;
@@ -240,11 +253,21 @@ final class ItemDatabase {
 	string selectRemoteTypeByRemoteDriveIdStmt;
 	string deleteItemByIdStmt;
 	bool databaseInitialised = false;
-	private Object databaseLock;
+	version (OnDemand) {
+		// The recursive mutex implements Object.Monitor, retaining all existing
+		// synchronized(databaseLock) semantics while permitting a tryLock.
+		private Mutex databaseLock;
+	} else {
+		private Object databaseLock;
+	}
 	
 	this(string filename, bool resyncRequested = false) {
 		// Initialise the database monitor used to serialise all database access
-		databaseLock = new Object();
+		version (OnDemand) {
+			databaseLock = new Mutex();
+		} else {
+			databaseLock = new Object();
+		}
 		
 		db = Database(filename);
 		int dbVersion;
@@ -366,12 +389,14 @@ final class ItemDatabase {
 		} 
 		
 		insertItemStmt = "
-			INSERT OR REPLACE INTO item (driveId, id, name, remoteName, type, eTag, cTag, mtime, parentId, quickXorHash, sha256Hash, remoteDriveId, remoteParentId, remoteId, remoteType, syncStatus, size, relocDriveId, relocParentId)
-			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+			INSERT OR REPLACE INTO item (driveId, id, name, remoteName, type, eTag, cTag, mtime, parentId, quickXorHash, sha256Hash, remoteDriveId, remoteParentId, remoteId, remoteType, syncStatus, size, relocDriveId, relocParentId, hydrationState)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
 		";
+		// Graph metadata does not establish local residency. An incoming unknown
+		// state preserves an existing record's residency; explicit states update it.
 		updateItemStmt = "
 			UPDATE item
-			SET name = ?3, remoteName = ?4, type = ?5, eTag = ?6, cTag = ?7, mtime = ?8, parentId = ?9, quickXorHash = ?10, sha256Hash = ?11, remoteDriveId = ?12, remoteParentId = ?13, remoteId = ?14, remoteType = ?15, syncStatus = ?16, size = ?17, relocDriveId = ?18, relocParentId = ?19
+			SET name = ?3, remoteName = ?4, type = ?5, eTag = ?6, cTag = ?7, mtime = ?8, parentId = ?9, quickXorHash = ?10, sha256Hash = ?11, remoteDriveId = ?12, remoteParentId = ?13, remoteId = ?14, remoteType = ?15, syncStatus = ?16, size = ?17, relocDriveId = ?18, relocParentId = ?19, hydrationState = CASE WHEN ?20 = '0' THEN hydrationState ELSE ?20 END
 			WHERE driveId = ?1 AND id = ?2
 		";
 		// Variant of updateItemStmt that leaves the record untouched when every stored column already holds the supplied value.
@@ -387,9 +412,9 @@ final class ItemDatabase {
 		// (see upsert()), so all other callers keep the unconditional update.
 		updateItemIfChangedStmt = "
 			UPDATE item
-			SET name = ?3, remoteName = ?4, type = ?5, eTag = ?6, cTag = ?7, mtime = ?8, parentId = ?9, quickXorHash = ?10, sha256Hash = ?11, remoteDriveId = ?12, remoteParentId = ?13, remoteId = ?14, remoteType = ?15, syncStatus = ?16, size = ?17, relocDriveId = ?18, relocParentId = ?19
+			SET name = ?3, remoteName = ?4, type = ?5, eTag = ?6, cTag = ?7, mtime = ?8, parentId = ?9, quickXorHash = ?10, sha256Hash = ?11, remoteDriveId = ?12, remoteParentId = ?13, remoteId = ?14, remoteType = ?15, syncStatus = ?16, size = ?17, relocDriveId = ?18, relocParentId = ?19, hydrationState = CASE WHEN ?20 = '0' THEN hydrationState ELSE ?20 END
 			WHERE driveId = ?1 AND id = ?2
-			AND NOT (name IS ?3 AND remoteName IS ?4 AND type IS ?5 AND eTag IS ?6 AND cTag IS ?7 AND mtime IS ?8 AND parentId IS ?9 AND quickXorHash IS ?10 AND sha256Hash IS ?11 AND remoteDriveId IS ?12 AND remoteParentId IS ?13 AND remoteId IS ?14 AND remoteType IS ?15 AND syncStatus IS ?16 AND size IS ?17 AND relocDriveId IS ?18 AND relocParentId IS ?19)
+			AND NOT (name IS ?3 AND remoteName IS ?4 AND type IS ?5 AND eTag IS ?6 AND cTag IS ?7 AND mtime IS ?8 AND parentId IS ?9 AND quickXorHash IS ?10 AND sha256Hash IS ?11 AND remoteDriveId IS ?12 AND remoteParentId IS ?13 AND remoteId IS ?14 AND remoteType IS ?15 AND syncStatus IS ?16 AND size IS ?17 AND relocDriveId IS ?18 AND relocParentId IS ?19 AND hydrationState IS (CASE WHEN ?20 = '0' THEN hydrationState ELSE ?20 END))
 		";
 		deleteOrphanItemStmt = "
 			DELETE FROM item
@@ -532,6 +557,7 @@ final class ItemDatabase {
 				size             TEXT,
 				relocDriveId     TEXT,
 				relocParentId    TEXT,
+				hydrationState   INTEGER NOT NULL DEFAULT 0 CHECK (hydrationState IN (0, 1, 2)),
 				PRIMARY KEY (driveId, id),
 				FOREIGN KEY (driveId, parentId)
 				REFERENCES item (driveId, id)
@@ -685,6 +711,30 @@ final class ItemDatabase {
 				executionStmt.exec();
 			} catch (SqliteException exception) {
 				// Handle errors appropriately
+				detailSQLErrorMessage(exception);
+			}
+		}
+	}
+
+	// Classify only the exact file version that was inspected. Do not rewrite
+	// Graph metadata, syncStatus or deltaLink, or change a known residency state.
+	void markHydratedIfCurrent(const ref Item item) {
+		if (item.hydrationState != HydrationState.unknown) return;
+		if (item.type != ItemType.file && !(item.type == ItemType.remote && item.remoteType == ItemType.file)) return;
+		synchronized(databaseLock) {
+			try {
+				auto stmt = db.prepare("UPDATE item SET hydrationState = 1 WHERE driveId = ?1 AND id = ?2 AND hydrationState = 0 AND (type = 'file' OR (type = 'remote' AND remoteType = 'file')) AND name IS ?3 AND COALESCE(parentId, '') = COALESCE(?4, '') AND COALESCE(eTag, '') = COALESCE(?5, '') AND COALESCE(size, '') = COALESCE(?6, '') AND COALESCE(quickXorHash, '') = COALESCE(?7, '') AND COALESCE(sha256Hash, '') = COALESCE(?8, '')");
+				scope(exit) stmt.finalise();
+				stmt.bind(1, item.driveId);
+				stmt.bind(2, item.id);
+				stmt.bind(3, item.name);
+				stmt.bind(4, item.parentId);
+				stmt.bind(5, item.eTag);
+				stmt.bind(6, item.size);
+				stmt.bind(7, item.quickXorHash);
+				stmt.bind(8, item.sha256Hash);
+				stmt.exec();
+			} catch (SqliteException exception) {
 				detailSQLErrorMessage(exception);
 			}
 		}
@@ -920,6 +970,38 @@ final class ItemDatabase {
 		}
 	}
 
+	version (OnDemand) {
+		// Read-only IPC projection. Never wait behind a sync-engine database
+		// lock or expose rows from an open write transaction. A false path
+		// lookup is not authoritative ENOENT: selectByPath also reports errors.
+		string lookupOnDemandMetadata(string path, string rootDriveId) {
+			if (!databaseLock.tryLock()) {
+				return `{"status":"busy"}`;
+			}
+			scope(exit) databaseLock.unlock();
+			if (!databaseInitialised || db.inTransaction()) {
+				return `{"status":"busy"}`;
+			}
+			Item item;
+			if (!selectByPath(path, rootDriveId, item)) {
+				return `{"status":"not_found_or_unavailable"}`;
+			}
+			// Only the metadata needed by the diagnostic channel is exported.
+			return JSONValue([
+				"status": JSONValue("ok"),
+				"driveId": JSONValue(item.driveId),
+				"id": JSONValue(item.id),
+				"parentId": JSONValue(item.parentId),
+				"name": JSONValue(item.name),
+				"type": JSONValue(to!string(item.type)),
+				"remoteType": JSONValue(to!string(item.remoteType)),
+				"mtime": JSONValue(item.mtime.toISOExtString()),
+				"size": JSONValue(item.size),
+				"hydrationState": JSONValue(cast(int) item.hydrationState)
+			]).toString();
+		}
+	}
+
 	// same as selectByPath() but it does not traverse remote folders, returns the remote element if that is what is required
 	bool selectByPathIncludingRemoteItems(const(char)[] path, string rootDriveId, out Item item) {
 		synchronized(databaseLock) {
@@ -1011,6 +1093,7 @@ final class ItemDatabase {
 			bind(17, size);
 			bind(18, relocDriveId);
 			bind(19, relocParentId);
+			bind(20, to!string(cast(int) hydrationState));
 		}
 	}
 
@@ -1098,6 +1181,18 @@ final class ItemDatabase {
 			default: item.remoteType = ItemType.none;    break; // Default to ItemType.none
 		}
 		
+		// Decode only recognised persistent residency states.
+		switch (dbRow[ItemDatabaseColumn.hydrationState]) {
+			case "0": item.hydrationState = HydrationState.unknown;   break;
+			case "1": item.hydrationState = HydrationState.hydrated;  break;
+			case "2": item.hydrationState = HydrationState.cloudOnly; break;
+			default:
+				addLogEntry("FATAL: Invalid DB hydrationState value: " ~ dbRow[ItemDatabaseColumn.hydrationState].idup);
+				addLogEntry("A --resync is required to rebuild the local item database.");
+				forceExit(EXIT_RESYNC_REQUIRED);
+				break;
+		}
+
 		// Return item
 		return item;
 	}

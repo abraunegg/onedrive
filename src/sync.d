@@ -5085,6 +5085,7 @@ class SyncEngine {
 		// Function variables
 		bool downloadFailed = false;
 		bool downloadTransferCompleted = false;
+		bool downloadResidencyValidated = false;
 		bool applyAuthoritativeTimestamp = false;
 		string OneDriveFileXORHash;
 		string OneDriveFileSHA256Hash;
@@ -5238,6 +5239,7 @@ class SyncEngine {
 					// facts about the completed transfer. All integrity inspection and the
 					// decision whether that download is acceptable remain here in sync.d.
 					bool delegate(DownloadCommitInfo) inspectDownloadBeforeCommit = (DownloadCommitInfo downloadCommitInfo) {
+						downloadResidencyValidated = false;
 						// Preserve the transfer-only timing boundary used by displayTransferMetrics().
 						downloadTransferEndTime = downloadCommitInfo.transferEndTime;
 
@@ -5283,6 +5285,8 @@ class SyncEngine {
 							}
 
 							if ((downloadFileSize == jsonFileSize) && (downloadedFileHash == onlineFileHash)) {
+								// A non-empty remote hash and reported size establish residency evidence.
+								downloadResidencyValidated = !onlineFileHash.empty && hasFileSize(onedriveJSONItem);
 								// Downloaded file matches size and hash
 								if (debugLogging) {addLogEntry("Downloaded file matches reported size and reported file hash", ["debug"]);}
 
@@ -5624,8 +5628,9 @@ class SyncEngine {
 				// As no download failure, calculate transfer metrics in a consistent manner
 				displayTransferMetrics(newItemPath, jsonFileSize, downloadTransferStartTime, downloadTransferEndTime, downloadWorkflowStartTime, Clock.currTime());
 
-				// Save this item into the database
-				saveItem(onedriveJSONItem);
+				// Only a validated, promoted canonical file establishes residency.
+				// The existing save path still owns all Graph metadata.
+				saveItem(onedriveJSONItem, validatedFileResidency(newItemPath, downloadTransferCompleted && downloadResidencyValidated && jsonFileSize >= 0, cast(ulong) jsonFileSize));
 
 				// If we are in a --dry-run situation - if we are, we need to track that we faked the download
 				if (dryRun) {
@@ -5732,6 +5737,42 @@ class SyncEngine {
 		if (appConfig.getValueBool("display_processing_time") && debugLogging) {
 			// Combine module name & running Function
 			displayFunctionProcessingTime(thisFunctionName, functionStartTime, Clock.currTime(), logKey);
+		}
+	}
+
+	// Residency classification is observational in this increment. It never
+	// changes transfer, filtering, reconciliation or local deletion decisions.
+	private bool classifyOnDemandResidency() {
+		return appConfig.getValueBool("on_demand") && !dryRun && !(uploadOnly && localDeleteAfterUpload);
+	}
+
+	private HydrationState validatedFileResidency(string path, bool validated, ulong expectedSize) {
+		if (!validated || !classifyOnDemandResidency()) return HydrationState.unknown;
+		try {
+			if (!isSymlink(path) && isFile(path) && getSize(path) == expectedSize)
+				return HydrationState.hydrated;
+		} catch (Exception e) {
+			if (debugLogging) {addLogEntry("Unable to establish file residency: " ~ path ~ " - " ~ e.msg, ["debug"]);}
+		}
+		return HydrationState.unknown;
+	}
+
+	// Existing version-20 records remain unclassified until the existing hash
+	// machinery positively verifies their bytes. Timestamp equality alone is
+	// insufficient. Already classified files incur no additional hash work.
+	private void classifyExistingFileResidency(Item item, string path) {
+		if (!classifyOnDemandResidency() || item.hydrationState != HydrationState.unknown) return;
+		if (item.type != ItemType.file && !(item.type == ItemType.remote && item.remoteType == ItemType.file)) return;
+		if (item.size.empty || (item.quickXorHash.empty && item.sha256Hash.empty)) return;
+		try {
+			ulong expectedSize = to!ulong(item.size);
+			if (validatedFileResidency(path, true, expectedSize) != HydrationState.hydrated) return;
+			auto before = getUploadSourceIdentity(path);
+			if (!testFileHash(path, item)) return;
+			if (validatedFileResidency(path, true, expectedSize) != HydrationState.hydrated || getUploadSourceIdentity(path) != before) return;
+			itemDB.markHydratedIfCurrent(item);
+		} catch (Exception e) {
+			if (debugLogging) {addLogEntry("Unable to classify existing file residency: " ~ path ~ " - " ~ e.msg, ["debug"]);}
 		}
 	}
 
@@ -7256,6 +7297,7 @@ class SyncEngine {
 						}
 						return;
 					}
+					classifyExistingFileResidency(dbItem, localFilePath);
 					SysTime itemModifiedTime = dbItem.mtime;
 					// Reduce time resolution to seconds before comparing
 					itemModifiedTime.fracSecs = Duration.zero;
@@ -9058,6 +9100,12 @@ class SyncEngine {
 				bool uploadIntegrityPassed;
 				// Check the integrity of the uploaded modified file, if the local file still exists
 				uploadIntegrityPassed = performUploadIntegrityValidationChecks(uploadResponse, localFilePath, thisFileSizeLocal);
+
+				if (validatedFileResidency(localFilePath, uploadIntegrityPassed && !disableUploadValidation && thisFileSizeLocal >= 0, cast(ulong) thisFileSizeLocal) == HydrationState.hydrated) {
+					Item residentItem;
+					if (itemDB.selectById(dbItem.driveId, dbItem.id, residentItem) && hasETag(uploadResponse) && residentItem.eTag == uploadResponse["eTag"].str)
+						itemDB.markHydratedIfCurrent(residentItem);
+				}
 
 				// Update the date / time of the file online to match the local item
 				// Get the local file last modified time
@@ -12158,7 +12206,7 @@ class SyncEngine {
 										zeroDataTraversal = true;
 
 										// Save online item details to the database
-										saveItem(fileDetailsFromOneDrive);
+										saveItem(fileDetailsFromOneDrive, validatedFileResidency(fileToUpload, sameContent && thisFileSize >= 0, cast(ulong) thisFileSize));
 									}
 								} else {
 									// A non-match may be a verified difference or an unknown
@@ -12619,7 +12667,7 @@ class SyncEngine {
 						// the local object as well, consistently for every account type.
 						if (simpleUploadUsed && uploadIntegrityPassed) {
 							// Save the upload response exactly as returned by Microsoft.
-							saveItem(uploadResponse);
+							saveItem(uploadResponse, validatedFileResidency(fileToUpload, uploadIntegrityPassed && !disableUploadValidation && thisFileSize >= 0, cast(ulong) thisFileSize));
 
 							// Preserve existing --upload-only semantics: when operating upload-only,
 							// do not modify the local object after the upload completes.
@@ -12650,7 +12698,7 @@ class SyncEngine {
 										// Successful Personal session upload already preserved the authoritative
 										// local filesystem timestamp in fileSystemInfo.
 										// Save the completed upload response directly; no timestamp PATCH required.
-										saveItem(uploadResponse);
+										saveItem(uploadResponse, validatedFileResidency(fileToUpload, uploadIntegrityPassed && !disableUploadValidation && thisFileSize >= 0, cast(ulong) thisFileSize));
 									} else {
 										// Preserve existing Personal-account integrity-failure handling.
 										uploadLastModifiedTime(parentItem, parentItem.driveId, newFileId, mtime, newFileETag);
@@ -12688,7 +12736,7 @@ class SyncEngine {
 								} else {
 									// integrity checks passed
 									// save the uploadResponse to the database
-									saveItem(uploadResponse);
+									saveItem(uploadResponse, validatedFileResidency(fileToUpload, uploadIntegrityPassed && !disableUploadValidation && thisFileSize >= 0, cast(ulong) thisFileSize));
 								}
 							}
 						}
@@ -13901,7 +13949,7 @@ class SyncEngine {
 	}
 
 	// Save JSON item details into the item database
-	void saveItem(JSONValue jsonItem) {
+	void saveItem(JSONValue jsonItem, HydrationState hydrationState = HydrationState.unknown) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -13991,6 +14039,10 @@ class SyncEngine {
 							item.driveId = testProvidedDriveIdForLengthIssue(item.driveId);
 						}
 					}
+
+					// Only explicitly validated file operations may supply residency.
+					if (item.type == ItemType.file || (item.type == ItemType.remote && item.remoteType == ItemType.file))
+						item.hydrationState = hydrationState;
 
 					// Add to the local database
 					if (debugLogging) {addLogEntry("Saving this DB item record: " ~ to!string(item), ["debug"]);}
