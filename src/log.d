@@ -20,6 +20,7 @@ import curlEngine : redactTransferUrlSecrets;
 
 version(Notifications) {
 	import dnotify;
+	import std.process : environment;
 }
 
 // Shared Application Logging Level Variables
@@ -185,8 +186,18 @@ class LogBuffer {
 	void notify(string message) {
 		// Use dnotify's functionality for GUI notifications, if GUI notification support has been compiled in
 		version(Notifications) {
+			// Determine the icon name to send with the GUI notification
+			// By default this is 'onedrive-notifications', which is installed into the hicolor icon theme by 'make install'
+			// Where an installation cannot make that icon name resolvable by the desktop notification service (for example, a sandboxed package),
+			// the packager can set 'ONEDRIVE_NOTIFICATION_ICON' to an icon name that the host is able to resolve
+			// If 'ONEDRIVE_NOTIFICATION_ICON' is not set, or is set to an empty value, the default icon name is used
+			// https://github.com/abraunegg/onedrive/issues/4016
+			string notificationIcon = environment.get("ONEDRIVE_NOTIFICATION_ICON", "");
+			if (notificationIcon.length == 0) {
+				notificationIcon = "onedrive-notifications";
+			}
 			try {
-				auto n = new Notification("OneDrive Client for Linux", message, "onedrive-notifications");
+				auto n = new Notification("OneDrive Client for Linux", message, notificationIcon);
 				n.show();
 			} catch (NotificationError e) {
 				addLogEntry("Unable to send notification to the D-Bus message bus daemon, disabling GUI notifications: " ~ e.message);
