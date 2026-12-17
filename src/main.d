@@ -1053,9 +1053,27 @@ int main(string[] cliArgs) {
 				return EXIT_FAILURE;
 			}
 			
+			// A conventional client must never infer local deletion from preview rows.
+			// This guard applies before the sync engine is initialised.
+			if (!appConfig.getValueBool("on_demand") && !syncOrMonitorMissing) {
+				try {
+					if (itemDB.hasCloudOnlyRecords()) {
+						addLogEntry("ERROR: Database contains cloud-only files. Do not use conventional sync with this experimental database.");
+						return EXIT_FAILURE;
+					}
+				} catch (Exception e) {
+					addLogEntry("ERROR: Unable to establish safe database residency state");
+					return EXIT_FAILURE;
+				}
+			}
+
 			// Initialise the syncEngine
 			syncEngineInstance = new SyncEngine(appConfig, itemDB, selectiveSync);
 			appConfig.syncEngineWasInitialised = syncEngineInstance.initialise();
+			if (appConfig.getValueBool("on_demand") && appConfig.getValueBool("monitor") && appConfig.accountType != "business") {
+				addLogEntry("ERROR: Experimental on-demand preview is currently limited to the default Business drive");
+				return EXIT_FAILURE;
+			}
 			
 			// Are we not doing a --sync or a --monitor operation?
 			if (syncOrMonitorMissing) { // this is 'true' if --sync or a --monitor were not used
@@ -1322,6 +1340,10 @@ int main(string[] cliArgs) {
 		if (!appConfig.getValueBool("resync")) {
 			// Check if there are any downloads that need to be resumed
 			if (syncEngineInstance.checkForResumableDownloads) {
+				if (appConfig.getValueBool("on_demand")) {
+					addLogEntry("ERROR: Interrupted download state is not supported in the experimental on-demand preview");
+					return EXIT_FAILURE;
+				}
 				// Need to re-process the the 'resumable data' to resume the download
 				addLogEntry("There are interrupted downloads that need to be resumed ...");
 				// Process the resumable download files
@@ -1330,6 +1352,10 @@ int main(string[] cliArgs) {
 			
 			// Check if there are interrupted upload session(s)
 			if (syncEngineInstance.checkForInterruptedSessionUploads) {
+				if (appConfig.getValueBool("on_demand")) {
+					addLogEntry("ERROR: Interrupted upload state is not supported in the experimental on-demand preview");
+					return EXIT_FAILURE;
+				}
 				// Need to re-process the session upload files to resume the failed session uploads
 				addLogEntry("There are interrupted session uploads that need to be resumed ...");
 				// Process the session upload files
@@ -1545,21 +1571,7 @@ int main(string[] cliArgs) {
 					filesystemMonitor.initialise();
 					addLogEntry("Local filesystem monitoring using inotify is active.");
 
-					// EXPERIMENTAL: mount only after existing inotify has attached to the
-					// physical tree. This is the key architectural behaviour under test.
-					version (OnDemand) {
-						if (appConfig.getValueBool("on_demand")) {
-							try {
-								addLogEntry("Starting experimental on-demand FUSE passthrough overlay ...");
-								onDemandInstance = new OnDemand(runtimeSyncDirectory, itemDB, appConfig.defaultDriveId, cast(int) verbosityCount);
-								onDemandInstance.start();
-								addLogEntry("Experimental on-demand FUSE passthrough overlay is active; existing inotify remains attached to the physical tree.");
-							} catch (OnDemandException e) {
-								addLogEntry("ERROR: " ~ e.msg);
-								return EXIT_FAILURE;
-							}
-						}
-					}
+
 				} catch (MonitorException e) {	
 					// monitor class initialisation failed
 					addLogEntry("ERROR: " ~ e.msg);
@@ -1567,6 +1579,21 @@ int main(string[] cliArgs) {
 				}
 			}
 			
+			// Mount after the existing inotify initialisation (when enabled).
+			// The parent has already entered the physical sync_dir.
+			version (OnDemand) {
+				if (appConfig.getValueBool("on_demand")) {
+					try {
+						addLogEntry("Starting experimental read-only on-demand namespace ...");
+						onDemandInstance = new OnDemand(runtimeSyncDirectory, itemDB, appConfig.defaultDriveId, cast(int) verbosityCount);
+						onDemandInstance.start();
+					} catch (OnDemandException e) {
+						addLogEntry("ERROR: " ~ e.msg);
+						return EXIT_FAILURE;
+					}
+				}
+			}
+
 			// Build one authoritative monitor startup status from the mode and notification
 			// configuration that will be used when the monitor loop starts. Component startup
 			// messages above remain console/log output only; the optional GUI notification is
@@ -1994,6 +2021,14 @@ int main(string[] cliArgs) {
 						monitorCycleUploadFailures,
 						monitorCycleRecycleBinFailures
 					);
+
+					// Update native desktop residency metadata after sync and before
+					// the monitor-loop GC boundary. No DB lock or FUSE callback is held.
+					version (OnDemand) {
+						if (onDemandInstance !is null && !shutdownRequested()) {
+							onDemandInstance.reconcileEmblems(delegate bool() { return shutdownRequested(); });
+						}
+					}
 
 					// Keep collection and heap minimisation adjacent. Do not allocate, format,
 					// log or inspect memory between these two operations.
@@ -3231,7 +3266,14 @@ void shutdownOnDemand() {
 	version (OnDemand) {
 		if (onDemandInstance !is null) {
 			if (debugLogging) {addLogEntry("Shutting down experimental on-demand FUSE overlay", ["debug"]);}
-			onDemandInstance.stop();
+			try {
+				onDemandInstance.stop();
+			} catch (OnDemandUnmountException e) {
+				// The namespace worker has already stopped. An unmount failure
+				// must not prevent the sync engine and database from closing.
+				addLogEntry("ERROR: " ~ e.msg);
+				addShutdownTelemetry("FUSE overlay shutdown failed; continuing application resource cleanup");
+			}
 			object.destroy(onDemandInstance);
 			onDemandInstance = null;
 		}

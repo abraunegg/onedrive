@@ -158,6 +158,29 @@ extern(System)
             })();
     }
 
+    // Synthetic xattrs use Linux size-probe semantics and do not access content.
+    private int dfuse_getxattr(const char* path, const char* name, char* buffer, size_t size)
+    {
+        return call!((Operations t) {
+            string value = t.getxattr(path[0..path.strlen], name[0..name.strlen]);
+            if (size == 0) { return cast(int) value.length; }
+            if (size < value.length) { return -errno.ERANGE; }
+            buffer[0..value.length] = value[];
+            return cast(int) value.length;
+        })();
+    }
+
+    private int dfuse_listxattr(const char* path, char* buffer, size_t size)
+    {
+        return call!((Operations t) {
+            string value = t.listxattr(path[0..path.strlen]);
+            if (size == 0) { return cast(int) value.length; }
+            if (size < value.length) { return -errno.ERANGE; }
+            buffer[0..value.length] = value[];
+            return cast(int) value.length;
+        })();
+    }
+
     private int dfuse_readlink(const char* path, char* buf, size_t size)
     {
         return call!(
@@ -387,6 +410,17 @@ export class Operations
         throw new FuseException(errno.EOPNOTSUPP);
     }
 
+    // Extended attributes exposed by the filesystem implementation.
+    string getxattr(const(char)[] path, const(char)[] name)
+    {
+        throw new FuseException(errno.EOPNOTSUPP);
+    }
+
+    string listxattr(const(char)[] path)
+    {
+        return "";
+    }
+
     /**
      * Read path into the provided buffer beginning at offset.
      *
@@ -596,6 +630,8 @@ public:
         fops.init = &dfuse_init;
         fops.access = &dfuse_access;
         fops.getattr = &dfuse_getattr;
+        fops.getxattr = &dfuse_getxattr;
+        fops.listxattr = &dfuse_listxattr;
         fops.readdir = &dfuse_readdir;
         fops.open = &dfuse_open;
         fops.release = &dfuse_release;

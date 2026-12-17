@@ -4,6 +4,7 @@
 aaafd
 AADSTS
 aarch
+ABIs
 abraunegg
 accrights
 accrightslen
@@ -97,6 +98,7 @@ chrooted
 classinfo
 clen
 cloexec
+closefrom
 Cloudflare
 cmptr
 cmsghdr
@@ -597,6 +599,7 @@ rul
 ruleset
 runstatedir
 runsvdir
+runtimes
 Ruppe
 rwxr
 safebackup
@@ -643,13 +646,14 @@ slist
 slptime
 Sockaddrs
 socketio
+socklen
 somevar
 sooooo
 specpart
 SSLVERSION
 startuml
-stat'ing
 statfs
+stat'ing
 statm
 stbuf
 stdc
@@ -703,9 +707,11 @@ Tting
 tumblerd
 tval
 typecons
+ucred
 uda
 udas
 uinteger
+uio
 ulnow
 uload
 ultotal

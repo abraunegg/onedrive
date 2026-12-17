@@ -2,12 +2,16 @@ module ondemand;
 
 // EXPERIMENTAL on-demand scaffold.
 //
-// Physical passthrough remains unchanged. The private namespace channel
-// exercises read-only metadata lookup; it does not influence filesystem results
-// and contains no Graph, download, upload or hydration logic.
+// Read-only namespace preview. SQLite supplies cloud-only file metadata;
+// existing physical directories and resident files remain passthrough.
+// Content retrieval and remote mutations are not exposed through IPC.
 
 import fused.fuse;
 import itemdb : ItemDatabase;
+import log : addLogEntry, debugLogging;
+version (linux) {
+	import emblems : ResidencyEmblems;
+}
 import std.utf : validate;
 import std.json : JSONValue, parseJSON;
 import core.sys.posix.sys.socket : socketpair, AF_UNIX, SOCK_SEQPACKET, send, shutdown, SHUT_RDWR, MSG_NOSIGNAL;
@@ -15,12 +19,12 @@ import core.sys.posix.sys.resource : getrlimit, rlimit, RLIMIT_NOFILE;
 import core.sys.posix.poll : poll, pollfd, POLLIN;
 import std.format : format;
 
-import core.stdc.errno : errno, EINTR;
+import core.stdc.errno : errno, EINTR, ECHILD, ENOENT, EACCES, EAGAIN, EIO, EINVAL, EOVERFLOW, ENODATA, ERANGE, EROFS;
 import core.sys.posix.fcntl : open, O_RDONLY, O_WRONLY, O_CREAT, O_EXCL, fcntl, F_SETFD, FD_CLOEXEC, F_GETFL, F_SETFL, O_NONBLOCK;
 import core.sys.posix.signal : kill, signal, SIGINT, SIGTERM, SIGKILL;
-import core.sys.posix.sys.stat : stat, lstat, fstat, S_ISDIR, mkdir, chmod, stat_t, mode_t;
+import core.sys.posix.sys.stat : stat, lstat, fstat, S_ISDIR, S_ISREG, S_IFREG, mkdir, chmod, stat_t, mode_t;
 import core.sys.posix.sys.wait : waitpid, WNOHANG;
-import core.sys.posix.unistd : fork, execv, close, pread, pwrite, unlink, rmdir, truncate, chown, readlink, symlink, _exit, getpid, getppid, getuid, getgid;
+import core.sys.posix.unistd : W_OK, X_OK, fork, execv, setpgid, close, pread, pwrite, unlink, rmdir, truncate, chown, readlink, symlink, _exit, getpid, getppid, getuid, getgid;
 import core.sys.posix.utime : utime, utimbuf;
 import core.sys.posix.sys.types : pid_t, uid_t, gid_t;
 
@@ -36,6 +40,12 @@ import core.time : dur;
 
 class OnDemandException : Exception {
     this(string message) { super(message); }
+}
+
+// Only raised after the namespace worker has stopped. The remaining
+// application resources can then be shut down even if unmount failed.
+class OnDemandUnmountException : OnDemandException {
+	this(string message) { super(message); }
 }
 
 // The minimum supported D runtimes do not expose all Linux socket constants.
@@ -212,8 +222,8 @@ private long receiveNamespacePacket(int fd, char[] packet, pid_t expectedPid, ui
 // One versioned LOOKUP per packet, with one outstanding request. The exact
 // sequence prefix is checked on both sides; invalid or stale packets close
 // the channel. No generic command, SQL or mutation operation is exposed.
-private string namespaceRequestPrefix(ulong sequence) {
-	return "FOD1 LOOKUP " ~ to!string(sequence) ~ "\n";
+private string namespaceRequestPrefix(ulong sequence, bool listChildren = false) {
+	return "FOD1 " ~ (listChildren ? "LIST_CHILDREN " : "LOOKUP ") ~ to!string(sequence) ~ "\n";
 }
 
 private string namespaceReplyPrefix(ulong sequence) {
@@ -243,17 +253,20 @@ public:
 		}
 	}
 
-	// The existing FUSE session uses a single request loop. A transport or
-	// protocol failure disables diagnostics, never changes physical results.
-	bool probe(const(char)[] path, int level) {
-		if (fd < 0 || !validNamespacePath(path)) {
-			return false;
+	// A single FUSE request loop serialises the authenticated protocol.
+	// Invalid or missing responses are never evidence that a file is absent.
+	JSONValue query(const(char)[] path, bool listChildren = false) {
+		if (!validNamespacePath(path)) {
+			return parseJSON(`{"status":"invalid_request"}`);
+		}
+		if (fd < 0) {
+			return parseJSON(`{"status":"unavailable"}`);
 		}
 		try {
 			if (sequence == ulong.max) {
 				throw new OnDemandException("namespace sequence exhausted");
 			}
-			string request = namespaceRequestPrefix(sequence) ~ path.idup;
+			string request = namespaceRequestPrefix(sequence, listChildren) ~ path.idup;
 			if (send(fd, request.ptr, request.length, MSG_NOSIGNAL) != cast(long) request.length) {
 				throw new OnDemandException("namespace request send failed");
 			}
@@ -275,11 +288,29 @@ public:
 			}
 			auto response = parseJSON(packet[prefix.length .. $].idup);
 			string status = response["status"].str;
-			if (status == "ok") {
+			if (status == "ok" && listChildren) {
+				auto names = response["names"].array;
+				if (names.length > 128) {
+					throw new OnDemandException("invalid namespace listing");
+				}
+				foreach (name; names) {
+					string component = name.str;
+					if (component.length == 0 || !validNamespacePath("/" ~ component) || component == "." || component == "..") {
+						throw new OnDemandException("invalid namespace name");
+					}
+					foreach (c; component) {
+						if (c == '/') {
+							throw new OnDemandException("invalid namespace component");
+						}
+					}
+				}
+			} else if (status == "ok") {
 				string itemType = response["type"].str;
 				string itemSize = response["size"].str;
 				auto residency = response["hydrationState"].integer;
-				if ((itemType != "root" && itemType != "dir" && itemType != "file" && itemType != "remote") || residency < 0 || residency > 2 || itemSize.length > 20) {
+				// Access the integer now, so malformed times cannot reach stat().
+				auto modified = response["mtimeSeconds"].integer;
+				if ((itemType != "root" && itemType != "dir" && itemType != "file") || residency < 0 || residency > 2 || itemSize.length > 20) {
 					throw new OnDemandException("invalid namespace metadata");
 				}
 				foreach (c; itemSize) {
@@ -287,23 +318,27 @@ public:
 						throw new OnDemandException("invalid namespace size");
 					}
 				}
-				// JSON escaping prevents newlines/control characters in paths
-				// from masquerading as independent diagnostic log entries.
-				fuseDiagnostic(level, format("namespace lookup path=%s type=%s size=%s hydrationState=%s", JSONValue(path.idup).toString(), itemType, itemSize, residency));
-			} else if (status == "busy" || status == "not_found_or_unavailable" || status == "unavailable" || status == "response_too_large") {
-				fuseDiagnostic(level, format("namespace lookup path=%s status=%s", JSONValue(path.idup).toString(), status));
-			} else {
+				if (residency == 2 && (itemType != "file" || itemSize.length == 0 || to!ulong(itemSize) > cast(ulong) long.max)) {
+					throw new OnDemandException("invalid cloud-only metadata");
+				}
+				fuseDiagnostic(2, format("namespace lookup path=%s type=%s size=%s hydrationState=%s", JSONValue(path.idup).toString(), itemType, itemSize, residency));
+			} else if (status != "busy" && status != "not_found" && status != "unavailable" && status != "response_too_large") {
 				throw new OnDemandException("invalid namespace response status");
 			}
 			++sequence;
-			return true;
+			return response;
 		} catch (Exception e) {
 			closeChannel();
-			// Do not log arbitrary untrusted response payloads or parser errors.
-			fuseDiagnostic(1, "namespace diagnostic channel disabled: invalid or unavailable response");
-			return false;
+			fuseDiagnostic(1, "namespace channel disabled: invalid or unavailable response");
+			return parseJSON(`{"status":"unavailable"}`);
 		}
 	}
+
+	bool probe(const(char)[] path, int level) {
+		auto response = query(path);
+		return response["status"].str != "unavailable" && response["status"].str != "invalid_request";
+	}
+
 }
 
 final class OnDemandPassthroughOperations : Operations {
@@ -324,6 +359,99 @@ private:
         throw new FuseException(e);
     }
 
+	// Translate transport/database failures separately from an authoritative miss.
+	JSONValue namespaceLookup(const(char)[] path, bool listChildren = false) {
+		auto response = namespaceClient.query(path, listChildren);
+		switch (response["status"].str) {
+			case "ok":
+			case "not_found":
+				return response;
+			case "busy":
+				throw new FuseException(EAGAIN);
+			case "response_too_large":
+				throw new FuseException(EOVERFLOW);
+			case "invalid_request":
+				throw new FuseException(EINVAL);
+			default:
+				throw new FuseException(EIO);
+		}
+	}
+
+	bool isCloudOnly(JSONValue response) {
+		return response["status"].str == "ok" && response["type"].str == "file" && response["hydrationState"].integer == 2;
+	}
+
+	// A virtual regular file has its true logical size, but no allocated blocks.
+	// Never manufacture bytes or permit a successful content open in this preview.
+	void cloudOnlyAttributes(JSONValue response, ref stat_t st) {
+		st = stat_t.init;
+		auto logicalSize = to!ulong(response["size"].str);
+		st.st_size = cast(typeof(st.st_size)) logicalSize;
+		if (st.st_size < 0 || cast(ulong) st.st_size != logicalSize) {
+			throw new FuseException(EOVERFLOW);
+		}
+		st.st_mode = cast(mode_t)(S_IFREG | 0x100); // POSIX mode 0400
+		st.st_nlink = 1;
+		st.st_uid = getuid();
+		st.st_gid = getgid();
+		st.st_blksize = 4096;
+		st.st_blocks = 0;
+		auto modified = response["mtimeSeconds"].integer;
+		static if (__traits(hasMember, stat_t, "st_mtim")) {
+			st.st_mtim.tv_sec = cast(typeof(st.st_mtim.tv_sec)) modified;
+			if (cast(long) st.st_mtim.tv_sec != modified) {
+				throw new FuseException(EOVERFLOW);
+			}
+			st.st_atim.tv_sec = st.st_mtim.tv_sec;
+			st.st_ctim.tv_sec = st.st_mtim.tv_sec;
+		} else static if (__traits(hasMember, stat_t, "st_mtimespec")) {
+			st.st_mtimespec.tv_sec = cast(typeof(st.st_mtimespec.tv_sec)) modified;
+			if (cast(long) st.st_mtimespec.tv_sec != modified) {
+				throw new FuseException(EOVERFLOW);
+			}
+			st.st_atimespec.tv_sec = st.st_mtimespec.tv_sec;
+			st.st_ctimespec.tv_sec = st.st_mtimespec.tv_sec;
+		} else {
+			st.st_mtime = cast(typeof(st.st_mtime)) modified;
+			if (cast(long) st.st_mtime != modified) {
+				throw new FuseException(EOVERFLOW);
+			}
+			st.st_atime = st.st_mtime;
+			st.st_ctime = st.st_mtime;
+		}
+	}
+
+	// Reject content access to virtual entries before attempting a physical open.
+	void rejectVirtualContent(const(char)[] path) {
+		stat_t st;
+		if (lstat(toStringz(physicalPath(path)), &st) != 0) {
+			int savedErrno = errno;
+			if (savedErrno == ENOENT && isCloudOnly(namespaceLookup(path))) {
+				throw new FuseException(EACCES);
+			}
+			throw new FuseException(savedErrno);
+		}
+	}
+
+	string residencyAttribute(const(char)[] path) {
+		auto response = namespaceLookup(path);
+		if (response["status"].str != "ok" || response["type"].str != "file") {
+			throw new FuseException(ENODATA);
+		}
+		stat_t physical;
+		int rc = lstat(toStringz(physicalPath(path)), &physical);
+		int savedErrno = errno;
+		auto state = response["hydrationState"].integer;
+		if (state == 1 && rc == 0 && S_ISREG(physical.st_mode)) {
+			return "hydrated";
+		}
+		if (state == 2 && rc != 0 && savedErrno == ENOENT) {
+			return "cloudOnly";
+		}
+		// Never give a misleading badge to a physical/DB collision.
+		throw new FuseException(ENODATA);
+	}
+
 public:
     this(int physicalDirectoryFd, OnDemandNamespaceClient namespaceClient) {
         this.namespaceClient = namespaceClient;
@@ -331,7 +459,6 @@ public:
     }
 
     override void getattr(const(char)[] path, ref stat_t st) {
-        if (fuseDiagnosticsEnabled()) namespaceClient.probe(path, 2);
         auto p = physicalPath(path);
         if (fuseDiagnosticsEnabled())
             fuseDiagnostic(2, format("getattr path='%s' physicalPath='%s'", path, p));
@@ -342,8 +469,10 @@ public:
         // so "/" is reported as the real backing directory. For descendants,
         // retain lstat() semantics so user-created symlinks are not followed.
         int rc;
+        int savedErrno;
         if (path.length == 0 || path == "/") {
             rc = stat(toStringz(p), &st);
+            savedErrno = errno;
             if (fuseDiagnosticsEnabled()) {
                 if (rc == 0)
                     fuseDiagnostic(2, format("getattr root stat rc=%s mode=%o mtime=%s",
@@ -353,32 +482,79 @@ public:
             }
         } else {
             rc = lstat(toStringz(p), &st);
+            savedErrno = errno;
             if (fuseDiagnosticsEnabled())
                 fuseDiagnostic(2, format("getattr lstat rc=%s errno=%s", rc, errno));
         }
 
-        int savedErrno = errno;
         if (rc != 0) {
-            errno = savedErrno;
-            throwErrno();
+            if (savedErrno == ENOENT) {
+                auto response = namespaceLookup(path);
+                if (isCloudOnly(response)) {
+                    cloudOnlyAttributes(response, st);
+                    return;
+                }
+            }
+            throw new FuseException(savedErrno);
+        }
+        if (fuseDiagnosticsEnabled()) {
+            namespaceClient.probe(path, 2);
         }
         fuseDiagnostic(2, "getattr returning success");
     }
 
-    override string[] readdir(const(char)[] path) {
-        string[] result = [".", ".."];
-        auto p = physicalPath(path);
-        try {
-            foreach (entry; dirEntries(p, SpanMode.shallow)) {
-                result ~= baseName(entry.name);
-            }
-        } catch (Exception) {
-            throwErrno();
-        }
-        return result;
-    }
+	override string[] readdir(const(char)[] path) {
+		string[] result = [".", ".."];
+		bool[string] seen;
+		seen["."] = true;
+		seen[".."] = true;
+		auto p = physicalPath(path);
+		try {
+			foreach (entry; dirEntries(p, SpanMode.shallow)) {
+				string name = baseName(entry.name).idup;
+				if (!(name in seen)) {
+					seen[name] = true;
+					result ~= name;
+				}
+			}
+		} catch (Exception) {
+			throw new FuseException(EIO);
+		}
+		auto response = namespaceLookup(path, true);
+		if (response["status"].str == "ok") {
+			foreach (nameValue; response["names"].array) {
+				string name = nameValue.str;
+				if (!(name in seen)) {
+					seen[name] = true;
+					result ~= name;
+				}
+			}
+		}
+		return result;
+	}
+
+	// This is a synthetic read-only attribute, never persisted to disk.
+	override string getxattr(const(char)[] path, const(char)[] name) {
+		if (name != "user.onedrive.hydrationState") {
+			throw new FuseException(ENODATA);
+		}
+		return residencyAttribute(path);
+	}
+
+	override string listxattr(const(char)[] path) {
+		try {
+			residencyAttribute(path);
+			return "user.onedrive.hydrationState\0";
+		} catch (FuseException e) {
+			if (e.errno == ENODATA) {
+				return "";
+			}
+			throw e;
+		}
+	}
 
     override void open(const(char)[] path) {
+        rejectVirtualContent(path);
         auto p = physicalPath(path);
         int fd = .open(toStringz(p), O_RDONLY);
         if (fd < 0) throwErrno();
@@ -386,6 +562,7 @@ public:
     }
 
     override ulong read(const(char)[] path, ubyte[] buf, ulong offset) {
+        rejectVirtualContent(path);
         auto p = physicalPath(path);
         int fd = .open(toStringz(p), O_RDONLY);
         if (fd < 0) throwErrno();
@@ -396,64 +573,43 @@ public:
     }
 
     override int write(const(char)[] path, in ubyte[] data, ulong offset) {
-        auto p = physicalPath(path);
-        int fd = .open(toStringz(p), O_WRONLY);
-        if (fd < 0) throwErrno();
-        scope(exit) close(fd);
-        auto n = pwrite(fd, data.ptr, data.length, cast(long)offset);
-        if (n < 0) throwErrno();
-        return cast(int)n;
+        throw new FuseException(EROFS);
     }
 
     override void truncate(const(char)[] path, ulong length) {
-        auto p = physicalPath(path);
-        if (.truncate(toStringz(p), cast(long)length) != 0) throwErrno();
+        throw new FuseException(EROFS);
     }
 
     override void mknod(const(char)[] path, int mode, ulong dev) {
-        // For the scaffold we only need normal file creation. FUSE commonly
-        // reaches this callback for a create followed by open/write.
-        auto p = physicalPath(path);
-        int fd = .open(toStringz(p), O_WRONLY | O_CREAT | O_EXCL, cast(mode_t)mode);
-        if (fd < 0) throwErrno();
-        close(fd);
+        throw new FuseException(EROFS);
     }
 
     override void mkdir(const(char)[] path, uint mode) {
-        auto p = physicalPath(path);
-        if (.mkdir(toStringz(p), cast(mode_t)mode) != 0) throwErrno();
+        throw new FuseException(EROFS);
     }
 
     override void unlink(const(char)[] path) {
-        auto p = physicalPath(path);
-        if (.unlink(toStringz(p)) != 0) throwErrno();
+        throw new FuseException(EROFS);
     }
 
     override void rmdir(const(char)[] path) {
-        auto p = physicalPath(path);
-        if (.rmdir(toStringz(p)) != 0) throwErrno();
+        throw new FuseException(EROFS);
     }
 
     override void rename(const(char)[] from, const(char)[] to) {
-        import core.stdc.stdio : rename;
-        auto pFrom = physicalPath(from);
-        auto pTo = physicalPath(to);
-        if (rename(toStringz(pFrom), toStringz(pTo)) != 0) throwErrno();
+        throw new FuseException(EROFS);
     }
 
     override void chmod(const(char)[] path, mode_t mode) {
-        auto p = physicalPath(path);
-        if (.chmod(toStringz(p), mode) != 0) throwErrno();
+        throw new FuseException(EROFS);
     }
 
     override void chown(const(char)[] path, uid_t uid, gid_t gid) {
-        auto p = physicalPath(path);
-        if (.chown(toStringz(p), uid, gid) != 0) throwErrno();
+        throw new FuseException(EROFS);
     }
 
     override void utime(const(char)[] path, utimbuf* times) {
-        auto p = physicalPath(path);
-        if (.utime(toStringz(p), times) != 0) throwErrno();
+        throw new FuseException(EROFS);
     }
 
     override size_t readlink(const(char)[] path, ubyte[] buf) {
@@ -465,16 +621,25 @@ public:
     }
 
     override void symlink(const(char)[] target, const(char)[] path) {
-        auto p = physicalPath(path);
-        auto t = target.idup;
-        if (.symlink(toStringz(t), toStringz(p)) != 0) throwErrno();
+        throw new FuseException(EROFS);
     }
 
     override bool access(const(char)[] path, int mode) {
         import core.sys.posix.unistd : access;
         auto p = physicalPath(path);
+        if ((mode & W_OK) != 0) {
+            throw new FuseException(EROFS);
+        }
         if (access(toStringz(p), mode) == 0) return true;
-        throwErrno();
+        int savedErrno = errno;
+        if (savedErrno == ENOENT && isCloudOnly(namespaceLookup(path))) {
+            // Metadata checks are allowed, content open is still rejected.
+            if ((mode & X_OK) != 0) {
+                throw new FuseException(EACCES);
+            }
+            return true;
+        }
+        throw new FuseException(savedErrno);
         return false;
     }
 }
@@ -516,7 +681,7 @@ int runOnDemandFuseHelper(string physicalDirectoryFdArgument, string syncDirecto
 		}
         auto operations = new OnDemandPassthroughOperations(physicalDirectoryFd, namespaceClient);
         auto fuse = new Fuse("onedrive-on-demand", true, false);
-        fuse.mount(operations, syncDirectory, []);
+        fuse.mount(operations, syncDirectory, ["ro", "default_permissions"]);
         return 0;
     } catch (Exception e) {
         stderr.writeln("[FUSE] helper failed: ", e.msg);
@@ -536,6 +701,9 @@ private:
     int namespaceFd = -1;
     Thread namespaceThread;
 	pid_t namespacePeerPid = -1;
+	version (linux) {
+		ResidencyEmblems residencyEmblems;
+	}
 
 	void serveNamespace() {
 		// Always wake the helper when the worker exits, even on a query error.
@@ -558,9 +726,14 @@ private:
 				break;
 			}
 			auto packet = request[0 .. cast(size_t) count];
+			bool listChildren = false;
 			string prefix = namespaceRequestPrefix(sequence);
 			if (packet.length < prefix.length || packet[0 .. prefix.length] != prefix) {
-				break;
+				listChildren = true;
+				prefix = namespaceRequestPrefix(sequence, true);
+				if (packet.length < prefix.length || packet[0 .. prefix.length] != prefix) {
+					break;
+				}
 			}
 			auto path = packet[prefix.length .. $];
 			if (!validNamespacePath(path)) {
@@ -569,7 +742,7 @@ private:
 			string reply;
 			try {
 				string relativePath = path == "/" ? "." : "." ~ path.idup;
-				reply = itemDB.lookupOnDemandMetadata(relativePath, rootDriveId);
+				reply = itemDB.lookupOnDemandMetadata(relativePath, rootDriveId, listChildren);
 			} catch (Exception e) {
 				reply = `{"status":"unavailable"}`;
 			}
@@ -612,6 +785,34 @@ public:
     @property bool isRunning() const { return running; }
     @property pid_t childPid() const { return fusePid; }
 
+	// Presentation only, after a completed monitor cycle. Require a visible
+	// overlay on a different device from the retained physical backing root.
+	// Never write desktop metadata for the unmounted physical directory.
+	void reconcileEmblems(bool delegate() shouldStop) {
+		version (linux) {
+			if (shouldStop()) return;
+			if (!running || physicalDirectoryFd < 0) {
+				if (debugLogging) addLogEntry("OneDrive residency emblems: skipped; on-demand overlay is not running", ["debug"]);
+				return;
+			}
+			stat_t physicalStat;
+			stat_t mountedStat;
+			if (fstat(physicalDirectoryFd, &physicalStat) != 0 ||
+				stat(toStringz(syncDirectory), &mountedStat) != 0 ||
+				physicalStat.st_dev == mountedStat.st_dev || !S_ISDIR(mountedStat.st_mode)) {
+				if (debugLogging) addLogEntry("OneDrive residency emblems: skipped; active FUSE overlay could not be verified", ["debug"]);
+				return;
+			}
+			try {
+				if (residencyEmblems is null) residencyEmblems = new ResidencyEmblems();
+				residencyEmblems.reconcile(syncDirectory, mountedStat.st_dev, shouldStop);
+			} catch (Exception e) {
+				// Desktop presentation must never prevent normal synchronisation.
+				fuseDiagnostic(1, "Unable to reconcile residency emblems: " ~ e.msg);
+			}
+		}
+	}
+
     void start() {
         if (running) return;
 		if (!NAMESPACE_SECURITY_SUPPORTED) {
@@ -632,13 +833,19 @@ public:
         }
         namespaceFd = namespacePair[0];
         int helperNamespaceFd = namespacePair[1];
+		bool namespaceStarted = false;
         scope(failure) {
             if (helperNamespaceFd >= 0) close(helperNamespaceFd);
-            stopNamespace();
-            if (physicalDirectoryFd >= 0) {
-                close(physicalDirectoryFd);
-                physicalDirectoryFd = -1;
-            }
+			// Once the worker and child are running, retain the backing descriptor
+			// and namespace channel for the normal shutdown path in main.d. It
+			// must be able to unmount and reap a helper that fails readiness.
+			if (!namespaceStarted || fusePid <= 0) {
+				stopNamespace();
+				if (physicalDirectoryFd >= 0) {
+					close(physicalDirectoryFd);
+					physicalDirectoryFd = -1;
+				}
+			}
         }
 		// Both endpoints are atomically close-on-exec from creation. Only
 		// the intended child clears that flag for the two allowed descriptors.
@@ -695,6 +902,11 @@ public:
         }
 
         if (fusePid == 0) {
+			// Keep terminal Ctrl+C directed at the main application. The parent
+			// coordinates unmount and signals the helper explicitly if required.
+			if (setpgid(0, 0) != 0) {
+				_exit(127);
+			}
             // POSIX fork boundary: immediately replace the child image. This
             // gives FUSE a fresh D runtime rather than continuing inside the
             // multi-threaded parent's inherited runtime state.
@@ -719,6 +931,7 @@ public:
             namespaceThread = new Thread(&serveNamespace);
             namespaceThread.isDaemon(true);
             namespaceThread.start();
+			namespaceStarted = true;
         } catch (Exception e) {
             kill(fusePid, SIGTERM);
             int status;
@@ -728,23 +941,68 @@ public:
             throw new OnDemandException("Unable to start namespace service: " ~ e.msg);
         }
 
-        // Parent retains its own descriptor for the duration of the experiment.
-        // Give fusermount a brief opportunity to establish the mount before the
-        // normal client continues.
-        Thread.sleep(dur!"msecs"(500));
-        int status;
-        if (waitpid(fusePid, &status, WNOHANG) == fusePid) {
-            close(physicalDirectoryFd);
-            physicalDirectoryFd = -1;
-            fusePid = -1;
-            throw new OnDemandException("Experimental FUSE process exited before the overlay became active");
-        }
-        running = true;
+		// The helper being alive does not mean that FUSE is mounted. In
+		// particular, closing inherited descriptors before exec can take longer
+		// than the old fixed startup delay. Verify the visible directory is on
+		// the overlay device before allowing the first monitor cycle to proceed.
+		if (debugLogging) addLogEntry("Waiting for experimental on-demand FUSE overlay to become accessible", ["debug"]);
+		foreach (attempt; 0 .. 100) {
+			int status;
+			auto childStatus = waitpid(fusePid, &status, WNOHANG);
+			if (childStatus == fusePid || (childStatus < 0 && errno == ECHILD)) {
+				fusePid = -1;
+				throw new OnDemandException("Experimental FUSE process exited before the overlay became active");
+			}
+			if (childStatus < 0 && errno != EINTR) {
+				throw new OnDemandException("Unable to check experimental FUSE helper during startup (errno " ~ to!string(errno) ~ ")");
+			}
+			stat_t visibleStat;
+			if (stat(toStringz(syncDirectory), &visibleStat) == 0 &&
+				S_ISDIR(visibleStat.st_mode) && visibleStat.st_dev != backingStat.st_dev) {
+				running = true;
+				if (debugLogging) addLogEntry("Experimental on-demand FUSE overlay is accessible; mount verified", ["debug"]);
+				return;
+			}
+			Thread.sleep(dur!"msecs"(100));
+		}
+		throw new OnDemandException("Experimental FUSE overlay did not become accessible during startup: " ~ syncDirectory);
     }
 
-    void stop() {
-        // Join the metadata worker before main.d destroys ItemDatabase, even
-        // when the existing unmount path reports an error.
+	// Reap the helper without signalling a PID which has already exited.
+	bool waitForHelper(int attempts) {
+		int status;
+		foreach (_; 0 .. attempts) {
+			auto result = waitpid(fusePid, &status, WNOHANG);
+			if (result == fusePid || (result < 0 && errno == ECHILD)) {
+				fusePid = -1;
+				return true;
+			}
+			if (result < 0 && errno != EINTR) {
+				throw new OnDemandUnmountException("Unable to wait for experimental FUSE helper (errno " ~ to!string(errno) ~ ")");
+			}
+			if (attempts > 1) {
+				Thread.sleep(dur!"msecs"(100));
+			}
+		}
+		return false;
+	}
+
+	// A successful unmount must expose the same physical directory which
+	// was opened before FUSE covered it. Do not infer success from the
+	// exit status of fusermount3 alone.
+	bool physicalDirectoryVisible() {
+		stat_t physicalStat;
+		stat_t visibleStat;
+		return physicalDirectoryFd >= 0 &&
+			fstat(physicalDirectoryFd, &physicalStat) == 0 &&
+			stat(toStringz(syncDirectory), &visibleStat) == 0 &&
+			physicalStat.st_dev == visibleStat.st_dev && physicalStat.st_ino == visibleStat.st_ino;
+	}
+
+	void stop() {
+		// Join the namespace worker before main.d may destroy ItemDatabase.
+		// A failure to join is not an unmount failure and must not be caught
+		// as one by the caller.
 		scope(exit) {
 			if (physicalDirectoryFd >= 0) {
 				close(physicalDirectoryFd);
@@ -753,87 +1011,86 @@ public:
 			running = false;
 		}
 		stopNamespace();
-        if (fusePid > 0) {
-            // Explicitly unmount the overlay before terminating the child.
-            // Killing a fuse_main() process is not sufficient: the kernel can
-            // retain a stale FUSE mount over sync_dir after the process exits.
-            try {
-                auto result = execute(["fusermount3", "-u", syncDirectory]);
-                if (result.status != 0) {
-                    throw new OnDemandException(
-                        "Unable to unmount experimental FUSE overlay from sync_dir: " ~
-                        syncDirectory ~ " (fusermount3 exit status " ~
-                        to!string(result.status) ~ ")");
-                }
-            } catch (OnDemandException e) {
-                // Preserve the safety fallback below: terminate the child even
-                // if userspace unmount failed, but surface the unmount failure.
-                kill(fusePid, SIGTERM);
-                int status;
-                foreach (_; 0 .. 20) {
-                    if (waitpid(fusePid, &status, WNOHANG) == fusePid) {
-                        fusePid = -1;
-                        break;
-                    }
-                    Thread.sleep(dur!"msecs"(100));
-                }
-                if (fusePid > 0) {
-                    kill(fusePid, SIGKILL);
-                    waitpid(fusePid, &status, 0);
-                    fusePid = -1;
-                }
-                throw e;
-            } catch (Exception e) {
-                kill(fusePid, SIGTERM);
-                int status;
-                foreach (_; 0 .. 20) {
-                    if (waitpid(fusePid, &status, WNOHANG) == fusePid) {
-                        fusePid = -1;
-                        break;
-                    }
-                    Thread.sleep(dur!"msecs"(100));
-                }
-                if (fusePid > 0) {
-                    kill(fusePid, SIGKILL);
-                    waitpid(fusePid, &status, 0);
-                    fusePid = -1;
-                }
-                throw new OnDemandException(
-                    "Unable to execute fusermount3 while stopping experimental FUSE overlay: " ~ e.msg);
-            }
+		if (fusePid <= 0) {
+			return;
+		}
 
-            // Successful unmount should make fuse_main() return. Wait for the
-            // child to exit cleanly before releasing the retained physical FD.
-            int status;
-            bool exited = false;
-            foreach (_; 0 .. 20) {
-                if (waitpid(fusePid, &status, WNOHANG) == fusePid) {
-                    exited = true;
-                    break;
-                }
-                Thread.sleep(dur!"msecs"(100));
-            }
-            if (!exited) {
-                kill(fusePid, SIGTERM);
-                foreach (_; 0 .. 20) {
-                    if (waitpid(fusePid, &status, WNOHANG) == fusePid) {
-                        exited = true;
-                        break;
-                    }
-                    Thread.sleep(dur!"msecs"(100));
-                }
-            }
-            if (!exited) {
-                kill(fusePid, SIGKILL);
-                waitpid(fusePid, &status, 0);
-            }
-            fusePid = -1;
-        }
+		// Try normal unmount first. Desktop activity may briefly hold the
+		// mount busy, so permit two further attempts before the fallback.
+		string unmountError;
+		foreach (attempt; 0 .. 3) {
+			try {
+				auto result = execute(["fusermount3", "-u", syncDirectory]);
+				if (result.status == 0) {
+					unmountError = null;
+					break;
+				}
+				unmountError = "fusermount3 exit status " ~ to!string(result.status) ~ ": " ~ result.output;
+			} catch (Exception e) {
+				unmountError = "Unable to execute fusermount3: " ~ e.msg;
+			}
+			if (diagnosticLevel >= 1) {
+				stderr.writeln("[FUSE] normal unmount attempt ", attempt + 1, " failed: ", unmountError);
+			}
+			if (attempt < 2) {
+				Thread.sleep(dur!"msecs"(100));
+			}
+		}
 
-        if (physicalDirectoryFd >= 0) {
-            close(physicalDirectoryFd);
-            physicalDirectoryFd = -1;
-        }
-        running = false;
-    }
+		// The current namespace preview is mounted read-only. A desktop file
+		// manager can hold directory references indefinitely, preventing a
+		// normal unmount. Detach the mount BEFORE terminating the helper so
+		// the physical sync_dir is not left behind a disconnected FUSE mount.
+		// Revisit this fallback before enabling writable mounts or hydration.
+		if (unmountError.length != 0 && !physicalDirectoryVisible()) {
+			if (diagnosticLevel >= 1) {
+				stderr.writeln("[FUSE] normal unmount unsuccessful; attempting lazy unmount of read-only overlay");
+			}
+			try {
+				auto result = execute(["fusermount3", "-u", "-z", syncDirectory]);
+				if (result.status == 0 && physicalDirectoryVisible()) {
+					unmountError = null;
+					fuseDiagnostic(1, "Lazy unmount complete; physical backing directory is visible");
+				} else {
+					unmountError ~= "; lazy unmount exit status " ~ to!string(result.status) ~ ": " ~ result.output;
+					if (result.status == 0) {
+						unmountError ~= " (physical backing directory not visible)";
+					}
+				}
+			} catch (Exception e) {
+				unmountError ~= "; unable to execute lazy unmount: " ~ e.msg;
+			}
+		}
+
+		// Retain the existing termination fallback, but avoid signalling a
+		// child that has already been reaped. Verify the backing directory
+		// again after the helper exits, including after an unmount failure.
+		if (!waitForHelper(unmountError.length == 0 ? 20 : 1)) {
+			kill(fusePid, SIGTERM);
+			if (!waitForHelper(20)) {
+				kill(fusePid, SIGKILL);
+				int status;
+				while (true) {
+					auto result = waitpid(fusePid, &status, 0);
+					if (result == fusePid || (result < 0 && errno == ECHILD)) {
+						fusePid = -1;
+						break;
+					}
+					if (result < 0 && errno != EINTR) {
+						throw new OnDemandUnmountException("Unable to reap experimental FUSE helper (errno " ~ to!string(errno) ~ ")");
+					}
+				}
+			}
+		}
+
+		// An already removed mount can produce a non-zero fusermount3 exit
+		// status. Accept it only if the original backing directory is visible.
+		if (!physicalDirectoryVisible()) {
+			throw new OnDemandUnmountException("Unable to verify removal of experimental FUSE overlay from sync_dir: " ~ syncDirectory ~
+				(unmountError.length ? " (" ~ unmountError ~ ")" : " (physical backing directory not visible)"));
+		}
+		if (unmountError.length) {
+			fuseDiagnostic(1, "Unmount command reported an error, but physical backing directory is visible: " ~ unmountError);
+		}
+	}
 }

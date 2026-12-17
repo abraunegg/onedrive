@@ -22,6 +22,8 @@ INSTALL = @INSTALL@
 ICON_THEMEDIR       = $(datadir)/icons/hicolor
 ICON_PLACES_DIR     = $(ICON_THEMEDIR)/scalable/places
 ICON_APPS_DIR       = $(ICON_THEMEDIR)/scalable/apps
+ICON_EMBLEMS_DIR    = $(ICON_THEMEDIR)/scalable/emblems
+ICON_EMBLEMS_SVG    = emblem-onedrive-hydrated.svg emblem-onedrive-cloud-only.svg
 ICON_TARGET_SVG     = onedrive.svg
 ICON_APP_TARGET_SVG = onedrive-notifications.svg
 ICON_SOURCE_SVG     = contrib/images/$(ICON_TARGET_SVG)
@@ -101,7 +103,7 @@ SOURCES = \
 	src/localAuth.d
 
 ifeq ($(ON_DEMAND),yes)
-SOURCES += src/ondemand.d src/c/fuse/common.d src/c/fuse/fuse.d src/fused/fuse.d
+SOURCES += src/ondemand.d src/emblems.d src/c/fuse/common.d src/c/fuse/fuse.d src/fused/fuse.d
 endif
 
 ifeq ($(NOTIFICATIONS),yes)
@@ -164,6 +166,9 @@ endif
 	# --- OneDrive application icon (notifications / desktop integration) ---
 	mkdir -p $(DESTDIR)$(ICON_APPS_DIR)
 	$(INSTALL) -m 0644 $(ICON_APP_SOURCE_SVG) $(DESTDIR)$(ICON_APPS_DIR)/$(ICON_APP_TARGET_SVG)
+	# --- OneDrive Files On-Demand residency emblems (hicolor) ---
+	mkdir -p $(DESTDIR)$(ICON_EMBLEMS_DIR)
+	$(INSTALL) -m 0644 $(addprefix contrib/images/,$(ICON_EMBLEMS_SVG)) $(DESTDIR)$(ICON_EMBLEMS_DIR)/
 	# Refresh icon cache only when installing to the live system, not during staged DESTDIR installs
 	if [ -z "$(DESTDIR)" ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then \
 		gtk-update-icon-cache -q -t -f -i "$(ICON_THEMEDIR)" || true; \
@@ -193,6 +198,8 @@ endif
 	rm -f $(DESTDIR)$(ICON_PLACES_DIR)/$(ICON_TARGET_SVG)
 	# --- OneDrive application icon (notifications / desktop integration) ---
 	rm -f $(DESTDIR)$(ICON_APPS_DIR)/$(ICON_APP_TARGET_SVG)
+	# --- OneDrive Files On-Demand residency emblems (hicolor) ---
+	rm -f $(addprefix $(DESTDIR)$(ICON_EMBLEMS_DIR)/,$(ICON_EMBLEMS_SVG))
 	# Refresh icon cache only when removing from the live system, not during staged DESTDIR installs
 	if [ -z "$(DESTDIR)" ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then \
 		gtk-update-icon-cache -q -t -f -i "$(ICON_THEMEDIR)" || true; \

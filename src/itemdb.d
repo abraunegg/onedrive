@@ -970,11 +970,46 @@ final class ItemDatabase {
 		}
 	}
 
+	// Fail closed if a database containing cloud-only records is opened for conventional sync.
+	bool hasCloudOnlyRecords() {
+		synchronized(databaseLock) {
+			auto query = db.prepare("SELECT 1 FROM item WHERE hydrationState = 2 LIMIT 1");
+			scope(exit) query.finalise();
+			auto rows = query.execStrictRead();
+			return !rows.empty;
+		}
+	}
+
 	version (OnDemand) {
-		// Read-only IPC projection. Never wait behind a sync-engine database
-		// lock or expose rows from an open write transaction. A false path
-		// lookup is not authoritative ENOENT: selectByPath also reports errors.
-		string lookupOnDemandMetadata(string path, string rootDriveId) {
+		// Resolve only within the configured drive, without following shared shortcuts.
+		// Unlike selectByPath, a query failure cannot masquerade as an absent item.
+		private bool resolveNamespaceItem(string path, string rootDriveId, out Item item) {
+			Item current = { driveId: rootDriveId };
+			string relativePath = "root/" ~ (startsWith(path, "./") || path == "." ? path.chompPrefix(".") : path);
+			auto query = db.prepare("SELECT * FROM item WHERE name = ?1 AND driveId IS ?2 AND parentId IS ?3 LIMIT 2");
+			scope(exit) query.finalise();
+			foreach (name; pathSplitter(relativePath)) {
+				if (!current.id.empty && current.type != ItemType.dir && current.type != ItemType.root) {
+					return false;
+				}
+				query.bind(1, name);
+				query.bind(2, current.driveId);
+				query.bind(3, current.id);
+				auto rows = query.execStrictRead();
+				if (rows.empty) {
+					return false;
+				}
+				current = buildItem(rows);
+				rows.step();
+				if (!rows.empty || current.type == ItemType.remote) {
+					throw new Exception("Ambiguous or unsupported on-demand namespace identity");
+				}
+			}
+			item = current;
+			return true;
+		}
+
+		string lookupOnDemandMetadata(string path, string rootDriveId, bool listChildren = false) {
 			if (!databaseLock.tryLock()) {
 				return `{"status":"busy"}`;
 			}
@@ -983,10 +1018,30 @@ final class ItemDatabase {
 				return `{"status":"busy"}`;
 			}
 			Item item;
-			if (!selectByPath(path, rootDriveId, item)) {
-				return `{"status":"not_found_or_unavailable"}`;
+			if (!resolveNamespaceItem(path, rootDriveId, item)) {
+				return `{"status":"not_found"}`;
 			}
-			// Only the metadata needed by the diagnostic channel is exported.
+			if (listChildren) {
+				if (item.type != ItemType.dir && item.type != ItemType.root) {
+					return `{"status":"not_found"}`;
+				}
+				// Preview limit: never return a silently truncated directory. The
+				// authenticated transport applies its own packet byte limit as well.
+				auto query = db.prepare("SELECT name FROM item WHERE driveId = ?1 AND parentId = ?2 AND type = 'file' AND hydrationState = 2 ORDER BY name LIMIT 129");
+				scope(exit) query.finalise();
+				query.bind(1, item.driveId);
+				query.bind(2, item.id);
+				string[] names;
+				auto rows = query.execStrictRead();
+				while (!rows.empty) {
+					if (names.length >= 128) {
+						return `{"status":"response_too_large"}`;
+					}
+					names ~= rows.front[0].idup;
+					rows.step();
+				}
+				return JSONValue(["status": JSONValue("ok"), "names": JSONValue(names)]).toString();
+			}
 			return JSONValue([
 				"status": JSONValue("ok"),
 				"driveId": JSONValue(item.driveId),
@@ -996,6 +1051,7 @@ final class ItemDatabase {
 				"type": JSONValue(to!string(item.type)),
 				"remoteType": JSONValue(to!string(item.remoteType)),
 				"mtime": JSONValue(item.mtime.toISOExtString()),
+				"mtimeSeconds": JSONValue(item.mtime.toUnixTime()),
 				"size": JSONValue(item.size),
 				"hydrationState": JSONValue(cast(int) item.hydrationState)
 			]).toString();

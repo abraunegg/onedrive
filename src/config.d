@@ -2517,6 +2517,15 @@ class ApplicationConfig {
 			operationalConflictDetected = true;
 		}
 		
+		// Experimental namespace presentation supports normal monitor operation.
+		// Other unvalidated operating combinations remain excluded.
+		if (getValueBool("on_demand") && getValueBool("monitor") &&
+			(getValueBool("cleanup_local_files") || getValueBool("dry_run") || getValueBool("upload_only") ||
+			 getValueBool("sync_business_shared_items") || !getValueString("single_directory").empty)) {
+			addLogEntry("ERROR: Experimental on-demand presentation does not support cleanup, dry-run, upload-only, shared items or single-directory operation");
+			operationalConflictDetected = true;
+		}
+
 		// --no-remote-delete can ONLY be enabled when --upload-only is used
 		if ((getValueBool("no_remote_delete")) && (!getValueBool("upload_only"))) {
 			addLogEntry("ERROR: --no-remote-delete can only be used with --upload-only");
