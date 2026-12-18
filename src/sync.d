@@ -2863,22 +2863,24 @@ class SyncEngine {
 				if (!discardDeltaJSONItem) {
 					// Check applicability against 'skip_file', 'skip_dir' and 'sync_list'
 					bool excludedBySyncList = false;
-					discardDeltaJSONItem = checkJSONAgainstClientSideFiltering(onedriveJSONItem, &excludedBySyncList);
+					bool excludedBySkipDir = false;
+					discardDeltaJSONItem = checkJSONAgainstClientSideFiltering(onedriveJSONItem, &excludedBySyncList, &excludedBySkipDir);
 
 					// A tracked item moved from an included path to an excluded path still
 					// requires local reconciliation. Leave its remote identity untouched.
-					if (discardDeltaJSONItem && excludedBySyncList && syncListConfigured &&
+					if (discardDeltaJSONItem && ((excludedBySyncList && syncListConfigured) || excludedBySkipDir) &&
 						(isItemFile(onedriveJSONItem) || isItemFolder(onedriveJSONItem)) &&
 						hasId(onedriveJSONItem) && hasParentReferenceDriveId(onedriveJSONItem) && hasParentReferenceId(onedriveJSONItem)) {
 						Item trackedItem;
-						if (itemDB.selectById(objectParentDriveId, thisItemId, trackedItem) &&
+						if (itemDB.selectById(excludedBySkipDir ? normaliseDisplaySyncStatusDriveId(objectParentDriveId) : objectParentDriveId, thisItemId, trackedItem) &&
 							trackedItem.syncStatus == "Y" &&
 							((trackedItem.parentId != objectParentId) || (trackedItem.name != thisItemName))) {
 							string oldLocalPath = computeItemPath(trackedItem.driveId, trackedItem.id);
 							if (!oldLocalPath.empty &&
 								!selectiveSync.isPathExcludedViaSyncList(oldLocalPath) &&
+								(!excludedBySkipDir || !pathExcludedBySkipDir(isItemFolder(onedriveJSONItem) ? oldLocalPath : dirName(oldLocalPath))) &&
 								!pathIsProtectedByNoSync(oldLocalPath)) {
-								addLogEntry("Remote item moved outside sync_list scope; removing previously synced local item: " ~ oldLocalPath, ["verbose"]);
+								addLogEntry("Remote item moved outside " ~ (excludedBySkipDir ? "skip_dir" : "sync_list") ~ " scope; removing previously synced local item: " ~ oldLocalPath, ["verbose"]);
 								idsToDelete ~= [trackedItem.driveId, trackedItem.id, trackedItem.parentId];
 							}
 						}
@@ -7876,10 +7878,25 @@ class SyncEngine {
 		return clientSideRuleExcludesPath;
 	}
 
+	// A directory excluded by skip_dir also excludes its descendants. Reuse the
+	// configured matcher at each directory boundary, not at file names.
+	private bool pathExcludedBySkipDir(string directoryPath) {
+		if (directoryPath.empty) return false;
+		string currentPath = buildNormalizedPath(directoryPath);
+		while (!currentPath.empty && currentPath != "." && currentPath != "/") {
+			if (selectiveSync.isDirNameExcluded(currentPath)) return true;
+			string parentPath = dirName(currentPath);
+			if (parentPath == currentPath) break;
+			currentPath = parentPath;
+		}
+		return false;
+	}
+
 	// Does this JSON item (as received from OneDrive API) get excluded from any operation based on any client side filtering rules?
 	// This function is used when we are fetching objects from the OneDrive API using a /children query to help speed up what object we query or when checking OneDrive Business Shared Files
-	bool checkJSONAgainstClientSideFiltering(JSONValue onedriveJSONItem, bool* excludedBySyncList = null) {
+	bool checkJSONAgainstClientSideFiltering(JSONValue onedriveJSONItem, bool* excludedBySyncList = null, bool* excludedBySkipDir = null) {
 		if (excludedBySyncList !is null) *excludedBySyncList = false;
+		if (excludedBySkipDir !is null) *excludedBySkipDir = false;
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -7978,8 +7995,34 @@ class SyncEngine {
 			}
 		}
 
+		// Native delta may report a moved item independently of its excluded parent.
+		// Use the current default-drive JSON path, not a possibly stale DB path.
+		bool checkedOnlineSkipDirPath = false;
+		if (excludedBySkipDir !is null && !appConfig.getValueString("skip_dir").empty &&
+			(isItemFolder(onedriveJSONItem) || isItemFile(onedriveJSONItem)) &&
+			normaliseDisplaySyncStatusDriveId(thisItemDriveId) == appConfig.defaultDriveId && hasParentReferencePath(onedriveJSONItem)) {
+			string parentPath = onedriveJSONItem["parentReference"]["path"].str;
+			auto rootSeparator = parentPath.indexOf(":");
+			if (rootSeparator != -1) {
+				parentPath = parentPath[rootSeparator + 1 .. $];
+				checkedOnlineSkipDirPath = parentPath.empty || startsWith(parentPath, "/");
+				if (containsURLEncodedItems(parentPath)) {
+					try { parentPath = decodeComponent(parentPath); }
+					catch (URIException exception) { checkedOnlineSkipDirPath = false; }
+				}
+				if (checkedOnlineSkipDirPath) {
+					string directoryPath = isItemFolder(onedriveJSONItem) ? parentPath ~ "/" ~ thisItemName : parentPath;
+					if (pathExcludedBySkipDir(directoryPath)) {
+						*excludedBySkipDir = true;
+						if (verboseLogging) {addLogEntry("Skipping path - excluded by skip_dir config: " ~ directoryPath, ["verbose"]);}
+						return true;
+					}
+				}
+			}
+		}
+
 		// Check if this is excluded by config option: skip_dir
-		if (!clientSideRuleExcludesPath) {
+		if (!clientSideRuleExcludesPath && !checkedOnlineSkipDirPath) {
 			// Is the item a folder?
 			if (isItemFolder(onedriveJSONItem)) {
 				// Only check path if config is != ""
@@ -17122,7 +17165,8 @@ class SyncEngine {
 				}
 			}
 
-			bool liveItemExcluded = checkJSONAgainstClientSideFiltering(onedriveJSONItem);
+			bool excludedBySkipDir = false;
+			bool liveItemExcluded = checkJSONAgainstClientSideFiltering(onedriveJSONItem, null, &excludedBySkipDir);
 			bool existingPathExcluded = true;
 			if (existingDBEntry && !existingItemPath.empty) {
 				existingPathExcluded = checkPathAgainstClientSideFiltering(existingItemPath);
