@@ -221,6 +221,8 @@ gshared
 gtk
 GVariant
 hdrs
+healthcheck
+hicolor
 hideonindex
 himmelblau
 hnsecs
@@ -481,6 +483,7 @@ qewrqwerwqer
 Qmark
 qpos
 Quadlet
+quadlet
 QWords
 qxor
 raf

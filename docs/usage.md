@@ -1953,6 +1953,15 @@ To disable *all* GUI notifications, add the following to your 'config' file:
 disable_notifications = "true"
 ```
 
+By default, GUI notifications are sent using the icon name `onedrive-notifications`, which is installed into the hicolor icon theme when the application is installed. Where an installation cannot make this icon name resolvable by the desktop notification service (for example, a sandboxed package), the icon name can be overridden by setting the `ONEDRIVE_NOTIFICATION_ICON` environment variable when starting the client. For example:
+```bash
+ONEDRIVE_NOTIFICATION_ICON=io.github.example.App onedrive --monitor
+```
+If `ONEDRIVE_NOTIFICATION_ICON` is not set, or is set to an empty value, the default icon name `onedrive-notifications` is used.
+
+> [!NOTE]
+> `ONEDRIVE_NOTIFICATION_ICON` is an environment variable, not an application configuration option. It is intended for packagers. The packager is responsible for ensuring that the specified icon is installed and resolvable by the desktop notification service; the application does not install or validate the icon.
+
 ### Using a local Recycle Bin
 By default, this application will process online deletions and directly delete the corresponding file or folder directly from your configured 'sync_dir'.
 
