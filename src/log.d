@@ -192,7 +192,7 @@ class LogBuffer {
 			// the packager can set 'ONEDRIVE_NOTIFICATION_ICON' to an icon name that the host is able to resolve
 			// If 'ONEDRIVE_NOTIFICATION_ICON' is not set, or is set to an empty value, the default icon name is used
 			// https://github.com/abraunegg/onedrive/issues/4016
-			string notificationIcon = environment.get("ONEDRIVE_NOTIFICATION_ICON", "");
+			string notificationIcon = environment.get("ONEDRIVE_NOTIFICATION_ICON", "").strip;
 			if (notificationIcon.length == 0) {
 				notificationIcon = "onedrive-notifications";
 			}
