@@ -157,6 +157,9 @@ This process authenticates the application with your account information, after 
 .TP
 \fBBROWSER\fP
 Specifies the browser executable that the client should try first when launching the Microsoft authorisation URL in a supported graphical environment. The value may be an executable name available through \fBPATH\fP or an explicit executable path. The value is treated as an executable name or path and is not interpreted as a shell command. If the specified browser cannot be launched, the client falls back to the normal desktop browser launch mechanism. This applies to both initial authentication and \fB--reauth\fP.
+.TP
+\fBONEDRIVE_NOTIFICATION_ICON\fP
+Specifies the icon name that the client sends with GUI notifications when it has been compiled with support for notifications. If this variable is not set, or is set to an empty value, the default icon name \fBonedrive-notifications\fP is used. This is intended for packagers whose installation cannot make the default icon name resolvable by the desktop notification service, for example a sandboxed package. The packager is responsible for ensuring that the specified icon is installed and resolvable by the desktop notification service.
 
 .SH GUI NOTIFICATIONS
 If the client has been compiled with support for notifications, the client will send notifications about client activity via libnotify to the GUI via DBus when the client is being run in --monitor mode.
