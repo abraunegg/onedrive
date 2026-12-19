@@ -80,8 +80,8 @@ struct Item {
 	string   relocParentId;
 }
 
-// Minimal database projection used only to walk a subtree for native Full Scan
-// True Up presence reconciliation. The caller retains only id; type is consumed
+// Minimal database projection used to walk a subtree for authoritative
+// presence reconciliation. The caller retains only id; type is consumed
 // immediately to determine whether recursion is required.
 struct ChildItemIdentity {
 	string   id;
@@ -206,16 +206,25 @@ Item makeDatabaseItem(JSONValue driveItem) {
 		}
 	}
 	
-	// We have 4 different operational modes where 'item.syncStatus' is used to flag if an item is synced or not:
+	// There are 4 operational modes that use generated /delta reconciliation:
 	// - National Cloud Deployments do not support /delta as a query
 	// - When using --single-directory
-	// - When using --download-only --cleanup-local-files
-	// - Are we scanning a Shared Folder
+	// - When using --download-only --cleanup-local-files for an authoritative pass
+	// - When scanning a Shared Folder
 	//
-	// Thus we need to track in the database that this item is in sync
-	// As we are making an item, set the syncStatus to Y
-	// ONLY when either of the three modes above are being used, all the existing DB entries will get set to N
-	// so when processing /children, it can be identified what the 'deleted' difference is
+	// A generated /delta response is built from the current /children inventory, not a
+	// change history containing deletion tombstones. Compare it with the tracked DB
+	// subtree to identify previously tracked items no longer in the applicable inventory.
+	//
+	// The syncStatus values used by this reconciliation are:
+	// - Y: tracked baseline; set when making an item from online data.
+	// - N: legacy unverified absence; not evidence of deletion (see issue #4001).
+	// - D: confirmed absent from a completed generated reconciliation; eligible for
+	//      normal deletion processing, subject to its existing safeguards.
+	//
+	// Do not persist provisional absence while enumerating /children. Native Full Scan
+	// True Up and generated reconciliation share in-memory identity tracking, but only
+	// generated reconciliation persists D for subsequent database consistency processing.
 	item.syncStatus = "Y";
 
 	// Return the created item
@@ -241,6 +250,7 @@ final class ItemDatabase {
 	string deleteItemByIdStmt;
 	bool databaseInitialised = false;
 	private Object databaseLock;
+	private ulong databaseFailureCount;
 	
 	this(string filename, bool resyncRequested = false) {
 		// Initialise the database monitor used to serialise all database access
@@ -545,7 +555,15 @@ final class ItemDatabase {
 		db.setVersion(itemDatabaseVersion);
 	}
 	
+	// Snapshot this counter before generated enumeration, then compare it after JSON
+	// processing. Some database operations report errors without throwing to the caller;
+	// any recorded failure during the pass must prevent new absence confirmation.
+	ulong getDatabaseFailureCount() {
+		synchronized(databaseLock) { return databaseFailureCount; }
+	}
+
 	void detailSQLErrorMessage(SqliteException exception) {
+		synchronized(databaseLock) { databaseFailureCount++; }
 		addLogEntry();
 		addLogEntry("A database statement execution error occurred: " ~ exception.msg);
 		addLogEntry();
@@ -691,8 +709,8 @@ final class ItemDatabase {
 	}
 
 	// Select only the fields required to enumerate the identity of a database
-	// subtree. Avoid SELECT * and buildItem() when native Full Scan True Up only
-	// needs to know which historical item IDs must be observed online.
+	// subtree. Avoid SELECT * and buildItem() when authoritative reconciliation
+	// only needs to know which historical item IDs must be observed online.
 	ChildItemIdentity[] selectChildItemIdentities(const(char)[] driveId, const(char)[] id) {
 		synchronized(databaseLock) {
 			ChildItemIdentity[] items;
@@ -1350,39 +1368,80 @@ final class ItemDatabase {
 		}
 	}
 	
-	// We have 4 different operational modes where 'item.syncStatus' is used to flag if an item is synced or not:
-	// - National Cloud Deployments do not support /delta as a query
-	// - When using --single-directory
-	// - When using --download-only --cleanup-local-files
-	// - Are we scanning a Shared Folder
+	// Issue #4001: legacy generated reconciliation marked the entire selected subtree N
+	// before querying /children. If enumeration was interrupted, a later local_first
+	// startup could consume those persisted N records as deletions before querying online.
 	//
-	// As we query /children to get all children from OneDrive, update anything in the database 
-	// to be flagged as not-in-sync, thus, we can use that flag to determine what was previously
-	// in-sync, but now deleted on OneDrive
-	void downgradeSyncStatusFlag(const(char)[] driveId, const(char)[] id) {
+	// N cannot distinguish an interrupted enumeration from a genuine online deletion.
+	// Restore all legacy N rows to the tracked baseline (Y), retaining their identities
+	// and metadata. This is not proof that the items still exist online; a subsequent
+	// applicable reconciliation must establish absence again before authorising deletion.
+	// Do not reset D, which represents a previously completed generated reconciliation.
+	// Called only for sync/monitor (dry-run uses its existing database copy).
+	void recoverLegacyReconciliationState() {
 		synchronized(databaseLock) {
-			assert(driveId);
-
-			auto stmt = db.prepare("UPDATE item SET syncStatus = 'N' WHERE driveId = ?1 AND id = ?2");
-			scope(exit) {
-				stmt.finalise(); // Ensure that the prepared statement is finalised after execution.
-			}
-
 			try {
-				stmt.bind(1, driveId);
-				stmt.bind(2, id);
-				stmt.exec();
+				// Avoid acquiring a write transaction on every startup when no legacy N rows exist.
+				// EXISTS always returns one row: an empty result (including SQLITE_BUSY in
+				// Statement.Result.step()) is a failed check, not proof that recovery is unnecessary.
+				{
+					auto stmt = db.prepare("SELECT EXISTS(SELECT 1 FROM item WHERE syncStatus = 'N')");
+					scope(exit) stmt.finalise();
+					auto result = stmt.exec();
+					if (result.empty || result.front.length != 1 || (result.front[0] != "0" && result.front[0] != "1")) {
+						throw new SqliteException(-1, "Unable to determine whether legacy reconciliation state requires recovery");
+					}
+					if (result.front[0] == "0") return;
+				}
+				// The read statement has been finalised before attempting the recovery write.
+				db.exec("UPDATE item SET syncStatus = 'Y' WHERE syncStatus = 'N'");
 			} catch (SqliteException exception) {
-				// Handle the error appropriately
-				detailSQLErrorMessage(exception);
+				addLogEntry("ERROR: Unable to recover legacy reconciliation state: " ~ exception.msg, ["error", "notify"]);
+				forceExit();
 			}
 		}
 	}
 
-	// The counterpart to downgradeSyncStatusFlag()
+	// Persist only the remaining identities from a successfully completed generated
+	// /children reconciliation, scoped to the enumerated drive. The caller must first
+	// complete enumeration and submitted JSON processing without a database error or
+	// exit request. D authorises subsequent consistency processing, not immediate deletion.
+	//
+	// Use a strict transaction rather than the best-effort batching helpers: a partial
+	// confirmation must not be left behind on failure. Retain the performance rationale
+	// from issue #3788: synchronous=FULL must not flush one transaction per item.
+	// Only the syncStatus column is updated; already confirmed D rows are not rewritten.
+	void confirmGeneratedAbsence(const(char)[] driveId, const string[] ids) {
+		if (ids.length == 0) return;
+		synchronized(databaseLock) {
+			assert(driveId);
+			try {
+				if (db.inTransaction()) throw new SqliteException(-1, "Unexpected open transaction during generated absence confirmation");
+				db.exec("BEGIN TRANSACTION;");
+				if (!db.inTransaction()) throw new SqliteException(-1, "Unable to begin generated absence confirmation");
+				{
+					auto stmt = db.prepare("UPDATE item SET syncStatus = 'D' WHERE driveId = ?1 AND id = ?2 AND syncStatus IS NOT 'D'");
+					scope(exit) stmt.finalise();
+					foreach (id; ids) {
+						stmt.bind(1, driveId);
+						stmt.bind(2, id);
+						stmt.exec();
+					}
+				}
+				db.exec("COMMIT;");
+			} catch (SqliteException exception) {
+				if (db.inTransaction()) rollbackTransaction();
+				addLogEntry("ERROR: Unable to commit confirmed generated absence: " ~ exception.msg, ["error", "notify"]);
+				forceExit();
+			}
+		}
+	}
+
 	// https://github.com/abraunegg/onedrive/issues/3937
 	//
-	// When an existing item is seen online during a generated /delta response, flag it as in-sync again.
+	// When a tracked item is retained during generated /delta reconciliation (including
+	// .nosync protection), clear any prior absence status. Normally it is already Y,
+	// as provisional candidates are no longer marked N before enumeration.
 	// Only the 'syncStatus' column is written, and only when it is not already 'Y', so the indexed columns of the record are left untouched.
 	// Updating the full record here would also maintain every secondary index holding that record, even
 	// though only the presence flag has changed.
@@ -1406,18 +1465,22 @@ final class ItemDatabase {
 		}
 	}
 
-	// We have 4 different operational modes where 'item.syncStatus' is used to flag if an item is synced or not:
+	// The 4 generated /delta operational modes are:
 	// - National Cloud Deployments do not support /delta as a query
 	// - When using --single-directory
-	// - When using --download-only --cleanup-local-files
-	// - Are we scanning a Shared Folder
+	// - When using --download-only --cleanup-local-files for an authoritative pass
+	// - When scanning a Shared Folder
 	//
-	// Select items that have a out-of-sync flag set
+	// The generated /children response has no deletion tombstones. Select only items
+	// marked D after a completed generated reconciliation for this drive, so the
+	// existing database consistency and integrity check can apply its deletion safeguards.
+	// Legacy N values are never deletion-eligible: an incomplete inventory is not proof
+	// of absence. This remains true even before legacy recovery has been performed.
 	Item[] selectOutOfSyncItems(const(char)[] driveId) {
 		synchronized(databaseLock) {
 			assert(driveId);
 			Item[] items;
-			auto stmt = db.prepare("SELECT * FROM item WHERE syncStatus = 'N' AND driveId = ?1");
+			auto stmt = db.prepare("SELECT * FROM item WHERE syncStatus = 'D' AND driveId = ?1");
 			scope(exit) stmt.finalise(); // Ensure that the prepared statement is finalised after execution.
 			
 			try {
@@ -1560,9 +1623,10 @@ final class ItemDatabase {
 				db.exec("BEGIN TRANSACTION;");
 			} catch (SqliteException exception) {
 				// If the transaction cannot be started, the database remains in autocommit mode.
-				// Each change is then still written as it was previously, just less efficiently,
-				// so this is a degradation rather than a failure.
+				// Ordinary writes can continue, less efficiently, but record the failure so a
+				// generated authoritative pass cannot confirm absence on this basis.
 				addLogEntry();
+				databaseFailureCount++;
 				addLogEntry("ERROR: Unable to begin a database transaction: " ~ exception.msg);
 				addLogEntry();
 			}
@@ -1585,6 +1649,7 @@ final class ItemDatabase {
 				db.exec("COMMIT;");
 			} catch (SqliteException exception) {
 				addLogEntry();
+				databaseFailureCount++;
 				addLogEntry("ERROR: Unable to commit the database transaction: " ~ exception.msg);
 				addLogEntry();
 			}
@@ -1608,6 +1673,7 @@ final class ItemDatabase {
 				db.exec("ROLLBACK;");
 			} catch (SqliteException exception) {
 				addLogEntry();
+				databaseFailureCount++;
 				addLogEntry("ERROR: Unable to roll back the database transaction: " ~ exception.msg);
 				addLogEntry();
 			}

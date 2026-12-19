@@ -1035,6 +1035,12 @@ int main(string[] cliArgs) {
 				return EXIT_FAILURE;
 			}
 			
+			// Issue #4001: interrupted legacy generated reconciliation may have left N records
+			// that do not prove online deletion. Recover them before initialising the sync engine
+			// or starting any sync/monitor operation, especially a local_first consistency check.
+			// Read-only/non-sync operations must not perform this recovery; dry-run uses its copy.
+			if (!syncOrMonitorMissing) itemDB.recoverLegacyReconciliationState();
+
 			// Initialise the syncEngine
 			syncEngineInstance = new SyncEngine(appConfig, itemDB, selectiveSync);
 			appConfig.syncEngineWasInitialised = syncEngineInstance.initialise();
@@ -1391,7 +1397,8 @@ int main(string[] cliArgs) {
 					return EXIT_FAILURE;
 				}
 				// Perform the DB consistency check 
-				// This will also delete any out-of-sync flagged items if configured to do so
+				// This also processes confirmed-absence (D) records from generated reconciliation
+				// when configured to do so, subject to the existing deletion safeguards.
 				syncEngineInstance.performDatabaseConsistencyAndIntegrityCheck();
 				// Do we cleanup local files?
 				// - Deletes of data from online will already have been performed, but what we are now doing is searching the local filesystem
