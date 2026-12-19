@@ -4189,10 +4189,6 @@ class SyncEngine {
 						// Return as no further action needed
 						return;
 					} else {
-						// item id is not in the database .. maybe a --resync ?
-						// file exists locally but is not in the sqlite database - maybe a failed download?
-						if (verboseLogging) {addLogEntry("Local item does not exist in local database - replacing with file from OneDrive - failed download?", ["verbose"]);}
-
 						// In a --resync scenario or if items.sqlite3 was deleted before startup,
 						// timestamps alone are not sufficient to decide that these are different files.
 						// If the content already matches the online item, reconcile metadata and DB
@@ -4213,8 +4209,14 @@ class SyncEngine {
 							return;
 						}
 
-						// Content differs. Do not rename the canonical file while merely queueing
-						// its replacement; downloadFileItem() preserves it only after validation.
+						// Issue #4021 - https://github.com/abraunegg/onedrive/issues/4021
+						// No matching content could be established; do not infer a failed download.
+						if (verboseLogging) {
+							addLogEntry((dryRun ? "DRY-RUN: Would queue" : "Queuing") ~ " OneDrive replacement for a local file without a matching database identity; matching content could not be established. The need for a safeBackup is evaluated before any actual replacement: " ~ newItemPath, ["verbose"]);
+						}
+
+						// Do not rename the canonical file while merely queueing its replacement;
+						// downloadFileItem() preserves it only after validation.
 					}
 				} else {
 					// Is the remote newer?
