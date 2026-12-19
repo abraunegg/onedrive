@@ -13,7 +13,7 @@ from pathlib import Path
 from framework.base import E2ETestCase
 from framework.context import E2EContext
 from framework.document_fixture import MULTI
-from framework.document_replacement import replacement_guid_continuity as validate_replacement_guid_continuity, multifragment_scenarios, run_document_scenario
+from framework.document_replacement import replacement_guid_continuity as validate_replacement_guid_continuity, multifragment_scenarios, run_document_scenarios
 from framework.manifest import build_manifest, write_manifest
 from framework.result import TestResult
 from framework.utils import CommandResult, command_to_string, reset_directory, write_onedrive_config, write_text_file
@@ -3600,15 +3600,11 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
                 )
             )
 
-        for scenario_id, kind in multifragment_scenarios():
-            if not context.should_run_scenario(self.case_id, scenario_id):
-                continue
-            document_artifacts: list[str] = []
-            passed, message, scenario_details = run_document_scenario(
-                context, self.case_id, scenario_id, kind, MULTI, False,
-                case_work_dir, case_log_dir, state_dir, document_artifacts,
-                multifragment=True,
-            )
+        scenarios = ((sid, kind, MULTI, False, False) for sid, kind in multifragment_scenarios())
+        for scenario_id, kind, passed, message, document_artifacts, scenario_details in run_document_scenarios(
+            context, self.case_id, scenarios, case_work_dir, case_log_dir, state_dir,
+            multifragment=True,
+        ):
             results.append(ScenarioResult(
                 scenario_id, f"modified multi-fragment {kind.upper()} upload-session replacement",
                 passed, "" if passed else message, document_artifacts, scenario_details,
