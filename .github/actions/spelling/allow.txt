@@ -222,6 +222,7 @@ gtk
 GVariant
 hdrs
 healthcheck
+hicolor
 hideonindex
 himmelblau
 hnsecs

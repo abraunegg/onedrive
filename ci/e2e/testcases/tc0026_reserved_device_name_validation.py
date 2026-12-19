@@ -153,6 +153,8 @@ class TestCase0026ReservedDeviceNameValidation(E2ETestCase):
             "--download-only",
             "--resync",
             "--resync-auth",
+            "--single-directory",
+            root_name,
             "--confdir",
             str(verify_conf),
         ]
