@@ -33,6 +33,10 @@ class _MonitorStatusSampler:
                     if not isinstance(document, dict):
                         raise ValueError("status document is not an object")
                     process = document.get("process", {})
+                    account = document.get("account", {})
+                    storage = document.get("storage", {})
+                    local = storage.get("local", {})
+                    cloud = storage.get("cloud", {})
                     snapshot = {
                         "state": process.get("state"),
                         "pid": document.get("pid"),
@@ -40,6 +44,10 @@ class _MonitorStatusSampler:
                         "monitor_loop": process.get("monitor_loop"),
                         "successful_cycle_count": document.get("sync", {}).get("successful_cycle_count"),
                         "last_cycle_result": document.get("sync", {}).get("last_cycle", {}).get("result"),
+                        "account_type": account.get("type"),
+                        "sync_dir": local.get("sync_dir"),
+                        "quota_restricted": cloud.get("quota_restricted"),
+                        "remaining_bytes": cloud.get("remaining_bytes"),
                         "updated_at": document.get("updated_at"),
                     }
                     observation = ("document", *snapshot.values())
@@ -106,6 +114,76 @@ class TestCase0091MonitorRuntimeTelemetry(MonitorModeTestCaseBase):
             time.sleep(0.1)
         return None
 
+    @staticmethod
+    def _validate_status_presentation_fields(path: Path, sync_root: Path,
+                                             e2e_target: str) -> str | None:
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+            account = document["account"]
+            storage = document["storage"]
+            local = storage["local"]
+            cloud = storage["cloud"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return f"monitor status presentation fields could not be read ({type(error).__name__})"
+
+        if not isinstance(account, dict) or not isinstance(account.get("type"), str):
+            return "monitor status account fields have an invalid shape"
+        if not isinstance(account.get("display_name"), str) or not isinstance(account.get("email"), str):
+            return "monitor status account identity values have an invalid shape"
+        target = e2e_target.lower()
+        expected_account_types = None
+        if target.startswith("personal"):
+            expected_account_types = {"personal"}
+        elif target == "sharepoint":
+            # A valid default /drive response identifies the signed-in Business
+            # account; otherwise the configured library is the account context.
+            expected_account_types = {"business", "documentLibrary"}
+        elif target.startswith("business"):
+            expected_account_types = {"business"}
+        if expected_account_types and account["type"] not in expected_account_types:
+            return "monitor status account type does not match the E2E account target"
+        if account["type"] != "documentLibrary" and not (
+                account["display_name"].strip() or account["email"].strip()):
+            return "monitor status did not publish owner identity returned for this account"
+        if not isinstance(local, dict) or not isinstance(local.get("sync_dir"), str):
+            return "monitor status local storage fields have an invalid shape"
+        if Path(local["sync_dir"]).resolve() != sync_root.resolve():
+            return "monitor status local sync directory does not match the configured directory"
+        if (not isinstance(cloud, dict) or not isinstance(cloud.get("quota_restricted"), bool)
+                or type(cloud.get("remaining_bytes")) is not int):
+            return "monitor status cloud storage fields have an invalid shape"
+        if cloud["quota_restricted"] and cloud["remaining_bytes"] != 0:
+            return "restricted cloud quota must be represented with zero remaining bytes"
+        return None
+
+    @staticmethod
+    def _validate_local_upload_quota_transition(before: dict[str, object],
+                                                after: dict[str, object],
+                                                payload_bytes: int) -> str | None:
+        before_restricted = before.get("quota_restricted")
+        after_restricted = after.get("quota_restricted")
+        before_remaining = before.get("remaining_bytes")
+        after_remaining = after.get("remaining_bytes")
+        if (not isinstance(before_restricted, bool) or not isinstance(after_restricted, bool)
+                or type(before_remaining) is not int or type(after_remaining) is not int):
+            return "monitor status quota snapshot was incomplete during local upload"
+
+        # Restricted drives have no usable online remaining value. For an
+        # available quota, the client cache subtracts the completed upload size;
+        # total/used are deliberately not published because they remain online
+        # snapshots while this remaining value changes locally.
+        if before_restricted:
+            if before_remaining != 0 or not after_restricted or after_remaining != 0:
+                return "restricted cloud quota changed during a local upload"
+            return None
+
+        expected_remaining = max(0, before_remaining - payload_bytes)
+        if after_remaining != expected_remaining:
+            return "published remaining quota did not account for the completed local upload"
+        if expected_remaining > 0 and after_restricted:
+            return "available quota became restricted despite positive remaining bytes"
+        return None
+
     def _run_scenario(self, context: E2EContext, layout, scenario_id: str,
                       artifacts: list[str], details: dict[str, object]) -> str | None:
         work_dir = layout.work_dir / scenario_id
@@ -163,6 +241,11 @@ class TestCase0091MonitorRuntimeTelemetry(MonitorModeTestCaseBase):
                 return "initial monitor cycle did not publish idle status"
             if initial.get("monitor_loop") != 1 or initial.get("successful_cycle_count") != 1 or initial.get("last_cycle_result") != "success":
                 return "initial scheduled cycle counters/result are incorrect"
+            presentation_error = self._validate_status_presentation_fields(
+                conf_monitor / "monitor-status.json", sync_root, context.e2e_target
+            )
+            if presentation_error:
+                return presentation_error
             if scenario_id == "RT-0001":
                 scenario_details["scheduled_syncing_observed"] = sampler.observed(pid, "syncing")
                 if not scenario_details["scheduled_syncing_observed"]:
@@ -245,6 +328,13 @@ class TestCase0091MonitorRuntimeTelemetry(MonitorModeTestCaseBase):
             scenario_details["final_status"] = final
             if final is None:
                 return "client did not restore idle after the observed syncing interval"
+            if scenario_id == "RT-0002":
+                quota_error = self._validate_local_upload_quota_transition(
+                    before, final, self.PAYLOAD_BYTES
+                )
+                scenario_details["quota_transition_validated"] = quota_error is None
+                if quota_error:
+                    return quota_error
             if (final.get("monitor_loop") != before.get("monitor_loop") or
                     final.get("successful_cycle_count") != before.get("successful_cycle_count")):
                 return "independent transfer incorrectly changed scheduled monitor-cycle counters"
