@@ -792,10 +792,10 @@ class TestCase0024BigDeleteSafeguardValidation(MonitorModeTestCaseBase):
             finally:
                 if (root / "protected").is_dir():
                     shutil.rmtree(root / "protected")
-                # Fail closed if any synthetic path unexpectedly reappeared.
-                if not root.is_dir() or any(root.iterdir()):
-                    failures.append(f"{label}: unexpected local content after fixture run")
-                    break
+            # Fail closed if any synthetic path unexpectedly reappeared.
+            if not root.is_dir() or any(root.iterdir()):
+                failures.append(f"{label}: unexpected local content after fixture run")
+                break
         # Use small genuine remote fixtures for the positive controls which
         # cannot be demonstrated by synthetic IDs or dry-run output alone.
         for label in ("real-block-force", "real-monitor-independent"):

@@ -180,6 +180,8 @@ class TestCase0015SkipSymlinksValidation(E2ETestCase):
             "--download-only",
             "--resync",
             "--resync-auth",
+            "--single-directory",
+            f"{root_name}/{scenario_id}",
             "--syncdir",
             str(verify_root),
             "--confdir",

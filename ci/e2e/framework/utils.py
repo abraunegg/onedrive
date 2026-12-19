@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import base64
 import time
+from functools import reduce
+from operator import xor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -486,20 +488,24 @@ def compute_quickxor_hash_bytes(data: bytes) -> str:
     Compute Microsoft QuickXorHash and return the same base64 string style used
     by the OneDrive client for .config.hash and .sync_list.hash files.
 
-    This implementation is sufficient for small text config files used by the
-    E2E harness.
+    The same hash is used for configuration and real payload integrity checks.
+    Fold repeated 160-byte periods before applying their bit rotations.
     """
     width_bits = 160
     shift = 11
     cell_count = width_bits // 8
     out = [0] * cell_count
 
-    for i, b in enumerate(data):
+    # The destination bit index repeats every 160 input bytes because the
+    # hash width is 160 bits and the rotation is 11 bits per input byte. XOR
+    # is associative and commutes with rotation, so combine each periodic
+    # column first. This preserves the exact hash while avoiding a Python
+    # bit-index calculation and two byte updates for every payload byte.
+    for i in range(min(len(data), width_bits)):
+        value = reduce(xor, data[i::width_bits], 0)
         bit_index = (i * shift) % width_bits
         byte_index = bit_index // 8
         bit_offset = bit_index % 8
-
-        value = b & 0xFF
 
         out[byte_index] ^= (value << bit_offset) & 0xFF
         if bit_offset > 0:
