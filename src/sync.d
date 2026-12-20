@@ -9527,7 +9527,10 @@ class SyncEngine {
 					}
 				}
 
-				if (!uploadOnly && (localModifiedTime < onlineModifiedTime) && !trustDatabaseBaseline) {
+				// Issue #4017: an explicit local mirror must retain the local content,
+				// including during --resync when there is no trusted database baseline.
+				if (!uploadOnly && !(appConfig.getValueBool("local_first") && appConfig.getValueBool("mirror_local_state")) &&
+				    (localModifiedTime < onlineModifiedTime) && !trustDatabaseBaseline) {
 					// Online File is actually newer than the locally modified file, or we cannot
 					// safely prove that the online item is unchanged from our database baseline.
 					if (debugLogging) {
@@ -12252,12 +12255,12 @@ class SyncEngine {
 										// In order for the processing of the local item as a 'changed' item, unfortunately we need to save the online data of the existing online file to the local DB
 										saveItem(fileDetailsFromOneDrive);
 
-										// --upload-only --local-first selects the canonical local
-										// content regardless of online timestamps; use the existing
-										// modified-file upload and database/eTag handling.
-										if (uploadOnly) {
-											// Local-first always uploads; ordinary upload-only reaches here
-											// only when its local timestamp is not older than online.
+										// Issue #4017: --local-first --mirror-local-state also selects
+										// the canonical local content regardless of online timestamps.
+										// Use the existing modified-file upload and database/eTag handling.
+										if (uploadOnly || (appConfig.getValueBool("local_first") && appConfig.getValueBool("mirror_local_state"))) {
+											// Ordinary upload-only reaches here only when its local timestamp
+											// is not older than online; explicit local authority always uploads.
 											uploadChangedLocalFileToOneDrive([changedItemParentDriveId, changedItemId, fileToUpload]);
 										} else {
 											// Which file is technically newer? The local file or the remote file?
