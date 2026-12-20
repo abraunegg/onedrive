@@ -1189,7 +1189,7 @@ This will synchronise files from your Microsoft OneDrive account to your `~/OneD
 > onedrive --sync --local-first
 > ```
 > 
-> When this option is enabled, the client will prioritise local data as the source of truth when comparing file differences and resolving synchronisation conflicts.
+> When this option is enabled, the client will prioritise local data as the source of truth when comparing file differences and resolving synchronisation conflicts. This changes reconciliation priority, not the applicable conflict detection or data preservation rules.
 > 
 
 ### Performing a single directory synchronisation with Microsoft OneDrive
@@ -1649,6 +1649,8 @@ Are you sure you wish to proceed with --resync? [Y/N]
 You must press `Y` or `y` to continue with `--resync` action. Any other entry will exit the application.
 
 #### Understanding the --resync risks and behaviour
+A `--resync` discards the previous synchronisation baseline but does not change the configured source of truth: Microsoft OneDrive remains the primary source of truth unless `--local-first` (or `local_first = "true"`) is enabled. See [the client architecture](./client-architecture.md#synchronisation-modes).
+
 A `--resync` **does not delete local-only files**. When a file exists locally but not in OneDrive, and is not excluded via a `sync_list` rule, it is treated as **new local content** and will be uploaded during the resynchronisation process.
 
 Local deletion of such files when using `--resync` only occurs when using the explicit local data destructive modes such as:

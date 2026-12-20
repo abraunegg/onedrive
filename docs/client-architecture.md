@@ -72,7 +72,7 @@ There are two primary execution modes:
 
 ### Default remote-first ordering
 
-The default bidirectional flow processes Microsoft OneDrive state before processing local changes. This is the normal ordering used by `--sync` and by normal `--monitor` reconciliation cycles when `--local-first` is not configured.
+**By default, Microsoft OneDrive is the primary source of truth.** The default bidirectional flow processes Microsoft OneDrive state before processing local changes. This is the normal ordering used by `--sync` and by normal `--monitor` reconciliation cycles when `--local-first` is not configured.
 
 The important point is that **remote-first describes ordering, not unconditional authority over local user data**. When an online file needs to replace a local pathname, the client still evaluates whether the existing local file contains unique data. If it does, that local content must be preserved before the online replacement is committed.
 
@@ -91,7 +91,7 @@ This is best understood as **remote-first reconciliation ordering**, rather than
 
 ### Local-first ordering
 
-With `--local-first`, local reconciliation is intentionally performed before the normal online pass. Typical invocations are `onedrive --sync --local-first` and `onedrive --monitor --local-first`.
+With `--local-first` (or `local_first = "true"`), the local filesystem is the primary source of truth for reconciliation. Local reconciliation is intentionally performed before the normal online pass. Typical invocations are `onedrive --sync --local-first` and `onedrive --monitor --local-first`.
 
 `--local-first` means **evaluate local intent first**. It does not mean that local bytes are allowed to blindly overwrite a file that has independently changed online. Before a modified tracked local file replaces its online counterpart, the client still obtains current online state and applies the conflict-protection policy described later in this document.
 
@@ -133,7 +133,7 @@ This is the purpose of `--resync`.
 
 When `--resync` is used, the client intentionally removes its previous synchronisation database state and creates a new baseline by re-enumerating the applicable Microsoft OneDrive state and reconciling it with the existing local filesystem according to the selected operational mode.
 
-`--resync` therefore does **not** mean that user file data has itself been lost. It means that the client has deliberately discarded its previous knowledge of what was considered synchronised.
+`--resync` therefore does **not** mean that user file data has itself been lost. It means that the client has deliberately discarded its previous knowledge of what was considered synchronised. It does not change the configured source of truth or introduce a newest-timestamp-wins conflict resolution policy.
 
 This distinction is important:
 
