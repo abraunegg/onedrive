@@ -12,6 +12,7 @@ from framework.auth_preflight import run_auth_preflight
 from framework.context import E2EContext
 from framework.database_capture import capture_onedrive_databases
 from framework.result import TestResult
+from framework.shared_folder_shortcut_cleanup import SharedFolderShortcutCleanupCase
 from framework.utils import write_text_file
 from testcases_personal_shared_folders.sfptc0001_clean_sync_pull_down import (
     SharedFolderPersonalTestCase0001CleanSyncPullDown,
@@ -34,6 +35,7 @@ def build_test_suite() -> list:
         SharedFolderPersonalTestCase0002CleanMonitorPullDown(),
         SharedFolderPersonalTestCase0003SyncListValidation(),
         SharedFolderPersonalTestCase0004OwnerPathCollision(),
+        SharedFolderShortcutCleanupCase("sfptc0005"),
     ]
 
 

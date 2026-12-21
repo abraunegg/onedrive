@@ -970,6 +970,35 @@ final class ItemDatabase {
 		}
 	}
 
+	// Retire a successfully deleted shared-folder shortcut and its owner-side tracking
+	// in a single SQLite statement. An interruption must not leave the owner-side row
+	// without its shortcut association, as a subsequent delete could target the owner.
+	void deleteSharedFolderShortcut(const ref Item sharedFolder, const ref Item shortcut) {
+		synchronized(databaseLock) {
+			auto p = db.prepare("
+				DELETE FROM item
+				WHERE (driveId = ?1 AND id = ?2)
+				   OR (driveId = ?3 AND id = ?4)
+				   OR (driveId = ?1 AND id = ?5 AND type = 'root'
+				       AND NOT EXISTS (SELECT 1 FROM item AS child
+				                       WHERE child.driveId = ?1 AND child.parentId = ?5 AND child.id <> ?2)
+				       AND NOT EXISTS (SELECT 1 FROM item AS link
+				                       WHERE link.type = 'remote' AND link.remoteDriveId = ?1 AND link.remoteId = ?5))
+			");
+			scope(exit) p.finalise();
+			try {
+				p.bind(1, sharedFolder.driveId);
+				p.bind(2, sharedFolder.id);
+				p.bind(3, shortcut.driveId);
+				p.bind(4, shortcut.id);
+				p.bind(5, sharedFolder.parentId);
+				p.exec();
+			} catch (SqliteException exception) {
+				detailSQLErrorMessage(exception);
+			}
+		}
+	}
+
 	private void bindItem(const ref Item item, ref Statement stmt) {
 		with (stmt) with (item) {
 			bind(1, driveId);

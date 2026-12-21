@@ -13505,6 +13505,10 @@ class SyncEngine {
 								// Get the DB entry for this 'remote' item
 								itemDB.selectRemoteTypeByRemoteDriveId(itemToDelete.driveId, itemToDelete.id, remoteShortcutLinkItem);
 							}
+
+							// A successful shortcut deletion may have retired this queued item or descendant.
+							// Never send an owner-side delete using a stale DB item.
+							if ((remoteShortcutLinkItem.type != ItemType.remote) && !itemDB.idInLocalDatabase(itemToDelete.driveId, itemToDelete.id)) return;
 						}
 
 						// We potentially now have the correct details to delete in our account
@@ -13513,18 +13517,6 @@ class SyncEngine {
 							if (debugLogging) {addLogEntry("remoteShortcutLinkItem: " ~ to!string(remoteShortcutLinkItem), ["debug"]);}
 							// Set actualItemToDelete to this data
 							actualItemToDelete = remoteShortcutLinkItem;
-
-							// Delete the shortcut reference in the local database
-							if (appConfig.accountType == "personal") {
-								// Personal Shared Folder deletion message
-								if (debugLogging) {addLogEntry("Deleted OneDrive Personal Shared Folder 'Shortcut Link'", ["debug"]);}
-							} else {
-								// Business Shared Folder deletion message
-								if (debugLogging) {addLogEntry("Deleted OneDrive Business Shared Folder 'Shortcut Link'", ["debug"]);}
-							}
-
-							// Perform action deletion from database
-							itemDB.deleteById(remoteShortcutLinkItem.driveId, remoteShortcutLinkItem.id);
 						} else {
 							// No data was returned, use the original data
 							actualItemToDelete = itemToDelete;
@@ -13536,6 +13528,7 @@ class SyncEngine {
 
 					// Track if the remote delete operation completed successfully before removing the item from the local database
 					bool onlineDeleteCompleted = false;
+					bool onlineDeleteAttempted = false;
 
 					// Try the online deletion using the 'actualItemToDelete' values
 					try {
@@ -13543,6 +13536,7 @@ class SyncEngine {
 						uploadDeletedItemOneDriveApiInstance = new OneDriveApi(appConfig);
 						uploadDeletedItemOneDriveApiInstance.initialise();
 
+						onlineDeleteAttempted = true;
 						if (!permanentDelete) {
 							// Perform the delete via the default OneDrive API instance
 							uploadDeletedItemOneDriveApiInstance.deleteById(actualItemToDelete.driveId, actualItemToDelete.id);
@@ -13551,15 +13545,18 @@ class SyncEngine {
 							uploadDeletedItemOneDriveApiInstance.permanentDeleteById(actualItemToDelete.driveId, actualItemToDelete.id);
 						}
 
-						// The OneDrive API call returned without exception
-						onlineDeleteCompleted = true;
-						addLogEntry("Successfully deleted item from Microsoft OneDrive: " ~ path, fileTransferNotifications());
+						// The API wrapper may return without exception on a forced transfer abort.
+						// Retain the association if completion is uncertain.
+						onlineDeleteCompleted = !(exitHandlerTriggered && appConfig.getValueBool("force_xfer_abort"));
+						if (onlineDeleteCompleted) {
+							addLogEntry("Successfully deleted item from Microsoft OneDrive: " ~ path, fileTransferNotifications());
+						}
 
 						// OneDrive API Instance Cleanup - Shutdown API, free curl object and memory
 						uploadDeletedItemOneDriveApiInstance.releaseCurlEngine();
 						uploadDeletedItemOneDriveApiInstance = null;
 					} catch (OneDriveException e) {
-						if (e.httpStatusCode == 404) {
+						if (onlineDeleteAttempted && e.httpStatusCode == 404) {
 							// item.id, item.eTag could not be found on the specified driveId
 							if (verboseLogging) {addLogEntry("OneDrive reported: The resource could not be found to be deleted.", ["verbose"]);}
 							// A 404 is considered successful for local cleanup because the item is already absent online
@@ -13575,24 +13572,18 @@ class SyncEngine {
 						uploadDeletedItemOneDriveApiInstance = null;
 					}
 
-					// Delete the reference in the local database - use the original input, but only after a successful remote delete
+					// Retire all shared folder associations only after successful remote deletion
+					// (or confirmed absence). Keep the ordinary item deletion behaviour unchanged.
 					if (onlineDeleteCompleted) {
-						itemDB.deleteById(itemToDelete.driveId, itemToDelete.id);
+						if (remoteShortcutLinkItem.type == ItemType.remote) {
+							// Remove the shortcut, owner-side tracking and any unused synthetic root atomically.
+							if (debugLogging) {addLogEntry("Removing OneDrive Shared Folder 'Shortcut Link' and associated database records", ["debug"]);}
+							itemDB.deleteSharedFolderShortcut(itemToDelete, remoteShortcutLinkItem);
+						} else {
+							itemDB.deleteById(itemToDelete.driveId, itemToDelete.id);
+						}
 					} else {
 						addLogEntry("WARNING: Retaining local database entry because remote delete did not complete: " ~ path);
-					}
-
-					// Was the original item a 'Shared Folder' ?
-					if (remoteShortcutLinkItem.type == ItemType.remote) {
-						// Are there any other 'children' for itemToDelete parent ... this parent may have other Shared Folders added to our account that we have not removed ..
-						Item[] remainingChildren;
-						remainingChildren ~= itemDB.selectChildren(itemToDelete.driveId, itemToDelete.parentId);
-
-						// Only if there are zero children for this parent item, remove the 'root' record
-						if (count(remainingChildren) == 0) {
-							// No more children for this parental object
-							itemDB.deleteById(itemToDelete.driveId, itemToDelete.parentId);
-						}
 					}
 				} else {
 					// log that this is a dry-run activity
