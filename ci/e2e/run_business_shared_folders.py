@@ -12,6 +12,7 @@ from framework.context import E2EContext
 from framework.database_capture import capture_onedrive_databases
 from framework.result import TestResult
 from framework.shared_folder_shortcut_cleanup import SharedFolderShortcutCleanupCase
+from framework.shared_folder_delta_identity import SharedFolderDeltaIdentityCase
 from framework.utils import write_text_file
 from testcases_business_shared_folders.bsftc0001_clean_sync_pull_down import (
     BusinessSharedFolderTestCase0001CleanSyncPullDown,
@@ -51,6 +52,7 @@ def build_test_suite() -> list:
         BusinessSharedFolderTestCase0007DirectSharedOfficeTimestampReplacement(),
         BusinessSharedFolderTestCase0008OwnerPathCollision(),
         SharedFolderShortcutCleanupCase("bsftc0009"),
+        SharedFolderDeltaIdentityCase("bsftc0010"),
     ]
 
 
