@@ -1331,7 +1331,7 @@ class SyncEngine {
 						addLogEntry("Syncing this OneDrive Personal Shared Folder: " ~ ensureStartsWithDotSlash(sharedFolderLogicalPath));
 					}
 					// Check this OneDrive Personal Shared Folder for changes
-					fetchOneDriveDeltaAPIResponse(remoteItem.remoteDriveId, remoteItem.remoteId, remoteItem.name, sharedFolderLogicalPath);
+					fetchOneDriveDeltaAPIResponse(remoteItem, sharedFolderLogicalPath);
 
 					// Process any download activities or cleanup actions for this OneDrive Personal Shared Folder
 					processDownloadActivities();
@@ -1380,7 +1380,7 @@ class SyncEngine {
 							}
 
 							// Check this OneDrive Business Shared Folder for changes
-							fetchOneDriveDeltaAPIResponse(remoteItem.remoteDriveId, remoteItem.remoteId, remoteItem.name, sharedFolderLogicalPath);
+							fetchOneDriveDeltaAPIResponse(remoteItem, sharedFolderLogicalPath);
 
 							// Process any download activities or cleanup actions for this OneDrive Business Shared Folder
 							processDownloadActivities();
@@ -1613,7 +1613,10 @@ class SyncEngine {
 	}
 
 	// Query OneDrive API for /delta changes and iterate through items online
-	void fetchOneDriveDeltaAPIResponse(string driveIdToQuery = null, string itemIdToQuery = null, string sharedFolderName = null, string sharedFolderLogicalPath = null) {
+	void fetchOneDriveDeltaAPIResponse(Item sharedFolderShortcut = Item.init, string sharedFolderLogicalPath = null) {
+		string driveIdToQuery = sharedFolderShortcut.remoteDriveId;
+		string itemIdToQuery = sharedFolderShortcut.remoteId;
+		string sharedFolderName = sharedFolderShortcut.name;
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -1684,6 +1687,28 @@ class SyncEngine {
 		currentSharedFolderOwnerPath = "";
 		currentSharedFolderOwnerPathResolved = false;
 
+		// Issue #4025: validate the selected shortcut before applying default account IDs.
+		// The caller already computed the recipient-side path from the exact shortcut.
+		// A second shortcut to the same owner item cannot be reconciled independently
+		// because owner-side database item identities are shared between those shortcuts.
+		if (sharedFolderShortcut.type != ItemType.none) {
+			Item remoteEntryItem;
+			Item ownerFolder;
+			if (sharedFolderShortcut.type != ItemType.remote || sharedFolderShortcut.remoteType != ItemType.dir ||
+				strip(driveIdToQuery).empty || strip(itemIdToQuery).empty || sharedFolderName.empty ||
+				sharedFolderShortcut.driveId.empty || sharedFolderShortcut.id.empty ||
+				sharedFolderLogicalPath.empty || sharedFolderLogicalPath == "." || sharedFolderLogicalPath == "/" ||
+				!itemDB.selectRemoteTypeByRemoteDriveId(driveIdToQuery, itemIdToQuery, remoteEntryItem, true) ||
+				remoteEntryItem.driveId != sharedFolderShortcut.driveId || remoteEntryItem.id != sharedFolderShortcut.id ||
+				remoteEntryItem.remoteType != ItemType.dir || remoteEntryItem.name != sharedFolderName ||
+				remoteEntryItem.parentId != sharedFolderShortcut.parentId ||
+				!itemDB.selectById(driveIdToQuery, itemIdToQuery, ownerFolder) ||
+				(ownerFolder.type != ItemType.dir && ownerFolder.type != ItemType.root)) {
+				addLogEntry(format("ERROR: Cannot resolve a unique and consistent Shared Folder database association for '%s' (owner drive ID: %s, item ID: %s). Aborting to prevent incorrect reconciliation.", sharedFolderLogicalPath, driveIdToQuery, itemIdToQuery), ["error", "notify"]);
+				forceExit();
+			}
+		}
+
 		// Was a driveId provided as an input
 		if (strip(driveIdToQuery).empty) {
 			// No provided driveId to query, use the account default
@@ -1738,11 +1763,11 @@ class SyncEngine {
 		//    Skipping path - excluded by sync_list config: Sub Folder Share/Sub Folder 1/Sub Folder 2
 		//
 		// When using 'sync_list' potentially nothing is going to match, as, we are getting the 'whole' path from their 'root' , not just the folder shared with us
-		if (!sharedFolderName.empty) {
+		if (sharedFolderShortcut.type != ItemType.none) {
 			// When using 'sync_list' we need to do this
 			sharedFolderDeltaGeneration = true;
 			currentSharedFolderName = sharedFolderName;
-			currentSharedFolderLogicalPath = sharedFolderLogicalPath.empty ? sharedFolderName : sharedFolderLogicalPath;
+			currentSharedFolderLogicalPath = sharedFolderLogicalPath;
 			if (debugLogging) {addLogEntry("Current shared-folder logical path for generated delta processing: " ~ currentSharedFolderLogicalPath, ["debug"]);}
 			generatedSimulatedDeltaResponse = true;
 		}
@@ -2152,30 +2177,10 @@ class SyncEngine {
 				pathToQuery = appConfig.getValueString("single_directory");
 			}
 
-			// We could also be syncing a Shared Folder of some description - is this empty?
-			if (!sharedFolderName.empty) {
-				// We need to build 'pathToQuery' to support Shared Folders being anywhere in the directory structure (#2824)
-				// Is the itemIdToQuery in the database? If this is not there, we cannot build the path
-				if (itemDB.idInLocalDatabase(driveIdToQuery, itemIdToQuery)) {
-					// The entries are in our DB, but we need to use our Drive details to compute the actual local path the the point of the 'remote' record and DB Tie Record
-					Item remoteEntryItem;
-					itemDB.selectByRemoteEntryByName(sharedFolderName, remoteEntryItem);
-
-					// Use the 'remote' item type DB entry to calculate the local path of this item, which then will match the path online for this Shared Folder
-					string computedLocalPathToQuery = computeItemPath(remoteEntryItem.driveId, remoteEntryItem.id);
-					// If we have a computed path, use it, else use 'sharedFolderName'
-					if (!computedLocalPathToQuery.empty) {
-						// computedLocalPathToQuery is not empty
-						pathToQuery = computedLocalPathToQuery;
-					} else {
-						// computedLocalPathToQuery is empty
-						pathToQuery = sharedFolderName;
-					}
-				} else {
-					// shared folder details are not even in the database ... fall back to this
-					pathToQuery = sharedFolderName;
-				}
-				// At this point we have either calculated the shared folder path, or not and can attempt to generate a /delta response from that path entry online
+			// Use the same verified recipient-side anchor for the online path query
+			// and generated-delta path mapping. Never look up a shortcut by name alone.
+			if (sharedFolderDeltaGeneration) {
+				pathToQuery = currentSharedFolderLogicalPath;
 			}
 
 			// Generate the simulated /delta view by walking /children, but feed each
@@ -2187,7 +2192,7 @@ class SyncEngine {
 			// first marks the database subtree out-of-sync, observed online items are
 			// restored as they are reconciled, and any remaining items are cleaned up
 			// only after the authoritative traversal has completed.
-			generateDeltaResponse(pathToQuery, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount);
+			generateDeltaResponse(pathToQuery, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount, driveIdToQuery, itemIdToQuery);
 
 			// Drain the final partial generated-response batch only after the complete
 			// authoritative /children traversal has finished.
@@ -14444,7 +14449,7 @@ class SyncEngine {
 	// The same technique can also be used when we are using --single-directory. The parent objects up to the single directory target can be added,
 	// then once the target of the --single-directory request is hit, all of the children of that path can be queried, giving a much more focused
 	// JSON response which can then be processed, negating the need to continuously traverse the tree and 'exclude' items
-	void generateDeltaResponse(string pathToQuery, ref long jsonItemsReceived, ref long generatedDeltaItemsSubmittedForProcessing, ref long generatedDeltaBatchesProcessed, long responseBundleCount) {
+	void generateDeltaResponse(string pathToQuery, ref long jsonItemsReceived, ref long generatedDeltaItemsSubmittedForProcessing, ref long generatedDeltaBatchesProcessed, long responseBundleCount, string expectedDriveId, string expectedItemId) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -14542,6 +14547,15 @@ class SyncEngine {
 			if (searchItem.driveId != appConfig.defaultDriveId) {
 				searchItem.driveId = testProvidedDriveIdForLengthIssue(searchItem.driveId);
 			}
+		}
+
+		// Issue #4025: the online path must still refer to the selected owner item.
+		// Validate after the existing Personal drive ID normalisation and before
+		// downgrading any database rows or processing any generated JSON.
+		if (sharedFolderDeltaGeneration && (searchItem.driveId != expectedDriveId || searchItem.id != expectedItemId)) {
+			addLogEntry(format("ERROR: The online Shared Folder path '%s' resolved to drive ID %s and item ID %s, expected drive ID %s and item ID %s. Aborting to prevent incorrect reconciliation.", pathToQuery, searchItem.driveId, searchItem.id, expectedDriveId, expectedItemId), ["error", "notify"]);
+			generateDeltaResponseOneDriveApiInstance.releaseCurlEngine();
+			forceExit();
 		}
 
 		// Before we get any data from the OneDrive API, flag any child object in the database as out-of-sync for this driveId & and object id
