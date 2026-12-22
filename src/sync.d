@@ -98,6 +98,12 @@ struct DeltaLinkDetails {
 	string latestDeltaLink;
 }
 
+// Match the composite identity used for persisted deltaLinks in the item database.
+struct DeltaLinkKey {
+	string driveId;
+	string itemId;
+}
+
 struct DatabaseItemsToDeleteOnline {
 	Item dbItem;
 	string localFilePath;
@@ -321,8 +327,8 @@ class SyncEngine {
 	string latestDeltaLink;
 	// Struct of containing the deltaLink details
 	DeltaLinkDetails deltaLinkCache;
-	// Array of driveId and deltaLink for use when performing the last examination of the most recent online data
-	alias DeltaLinkInfo = string[string];
+	// Cache completed deltaLinks by drive ID and enumeration root item ID.
+	alias DeltaLinkInfo = string[DeltaLinkKey];
 	DeltaLinkInfo deltaLinkInfo;
 	// Flag to denote data cleanup pass when using --download-only --cleanup-local-files
 	bool cleanupDataPass = false;
@@ -1811,7 +1817,7 @@ class SyncEngine {
 				currentDeltaLink = null;
 			} else {
 				// Try and get the current Delta Link from the internal cache, this saves a DB I/O call
-				currentDeltaLink = getDeltaLinkFromCache(deltaLinkInfo, driveIdToQuery);
+				currentDeltaLink = getDeltaLinkFromCache(deltaLinkInfo, driveIdToQuery, itemIdToQuery);
 
 				// Is currentDeltaLink empty (no cached entry found) ?
 				if (currentDeltaLink.empty) {
@@ -3933,7 +3939,7 @@ class SyncEngine {
 				itemDB.setDeltaLink(deltaLinkCache.driveId, deltaLinkCache.itemId, deltaLinkCache.latestDeltaLink);
 
 				// Now that the DB is updated, when we perform the last examination of the most recent online data, cache this so this can be obtained this from memory
-				cacheLatestDeltaLink(deltaLinkInfo, deltaLinkCache.driveId, deltaLinkCache.latestDeltaLink);
+				cacheLatestDeltaLink(deltaLinkInfo, deltaLinkCache.driveId, deltaLinkCache.itemId, deltaLinkCache.latestDeltaLink);
 			}
 		} else {
 			// exitHandlerTriggered triggered
@@ -3947,8 +3953,8 @@ class SyncEngine {
 		}
 	}
 
-	// Function to add or update a key pair in the deltaLinkInfo array
-	void cacheLatestDeltaLink(ref DeltaLinkInfo deltaLinkInfo, string driveId, string latestDeltaLink) {
+	// Function to add or update the deltaLink for an enumeration scope
+	void cacheLatestDeltaLink(ref DeltaLinkInfo deltaLinkInfo, string driveId, string itemId, string latestDeltaLink) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -3960,12 +3966,13 @@ class SyncEngine {
 			displayFunctionProcessingStart(thisFunctionName, logKey);
 		}
 
-		if (driveId !in deltaLinkInfo) {
-			if (debugLogging) {addLogEntry("Added new latestDeltaLink entry: " ~ driveId ~ " -> " ~ latestDeltaLink, ["debug"]);}
+		auto scopeKey = DeltaLinkKey(driveId, itemId);
+		if (scopeKey !in deltaLinkInfo) {
+			if (debugLogging) {addLogEntry("Added new latestDeltaLink entry: " ~ driveId ~ " / " ~ itemId ~ " -> " ~ latestDeltaLink, ["debug"]);}
 		} else {
-			if (debugLogging) {addLogEntry("Updated latestDeltaLink entry for " ~ driveId ~ " from " ~ deltaLinkInfo[driveId] ~ " to " ~ latestDeltaLink, ["debug"]);}
+			if (debugLogging) {addLogEntry("Updated latestDeltaLink entry for " ~ driveId ~ " / " ~ itemId ~ " from " ~ deltaLinkInfo[scopeKey] ~ " to " ~ latestDeltaLink, ["debug"]);}
 		}
-		deltaLinkInfo[driveId] = latestDeltaLink;
+		deltaLinkInfo[scopeKey] = latestDeltaLink;
 
 		// Display function processing time if configured to do so
 		if (appConfig.getValueBool("display_processing_time") && debugLogging) {
@@ -3974,8 +3981,8 @@ class SyncEngine {
 		}
 	}
 
-	// Function to get the latestDeltaLink based on driveId
-	string getDeltaLinkFromCache(ref DeltaLinkInfo deltaLinkInfo, string driveId) {
+	// Function to get the latestDeltaLink for an enumeration scope
+	string getDeltaLinkFromCache(ref DeltaLinkInfo deltaLinkInfo, string driveId, string itemId) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -3988,8 +3995,9 @@ class SyncEngine {
 		}
 
 		string cachedDeltaLink;
-		if (driveId in deltaLinkInfo) {
-			cachedDeltaLink = deltaLinkInfo[driveId];
+		auto scopeKey = DeltaLinkKey(driveId, itemId);
+		if (scopeKey in deltaLinkInfo) {
+			cachedDeltaLink = deltaLinkInfo[scopeKey];
 		}
 
 		// Display function processing time if configured to do so
