@@ -98,6 +98,12 @@ struct DeltaLinkDetails {
 	string latestDeltaLink;
 }
 
+// Match the composite identity used for persisted deltaLinks in the item database.
+struct DeltaLinkKey {
+	string driveId;
+	string itemId;
+}
+
 struct DatabaseItemsToDeleteOnline {
 	Item dbItem;
 	string localFilePath;
@@ -325,8 +331,8 @@ class SyncEngine {
 	string latestDeltaLink;
 	// Struct of containing the deltaLink details
 	DeltaLinkDetails deltaLinkCache;
-	// Array of driveId and deltaLink for use when performing the last examination of the most recent online data
-	alias DeltaLinkInfo = string[string];
+	// Cache completed deltaLinks by drive ID and enumeration root item ID.
+	alias DeltaLinkInfo = string[DeltaLinkKey];
 	DeltaLinkInfo deltaLinkInfo;
 	// Flag to denote data cleanup pass when using --download-only --cleanup-local-files
 	bool cleanupDataPass = false;
@@ -1335,7 +1341,7 @@ class SyncEngine {
 						addLogEntry("Syncing this OneDrive Personal Shared Folder: " ~ ensureStartsWithDotSlash(sharedFolderLogicalPath));
 					}
 					// Check this OneDrive Personal Shared Folder for changes
-					fetchOneDriveDeltaAPIResponse(remoteItem.remoteDriveId, remoteItem.remoteId, remoteItem.name, sharedFolderLogicalPath);
+					fetchOneDriveDeltaAPIResponse(remoteItem, sharedFolderLogicalPath);
 
 					// Process any download activities or cleanup actions for this OneDrive Personal Shared Folder
 					processDownloadActivities();
@@ -1384,7 +1390,7 @@ class SyncEngine {
 							}
 
 							// Check this OneDrive Business Shared Folder for changes
-							fetchOneDriveDeltaAPIResponse(remoteItem.remoteDriveId, remoteItem.remoteId, remoteItem.name, sharedFolderLogicalPath);
+							fetchOneDriveDeltaAPIResponse(remoteItem, sharedFolderLogicalPath);
 
 							// Process any download activities or cleanup actions for this OneDrive Business Shared Folder
 							processDownloadActivities();
@@ -1617,7 +1623,10 @@ class SyncEngine {
 	}
 
 	// Query OneDrive API for /delta changes and iterate through items online
-	void fetchOneDriveDeltaAPIResponse(string driveIdToQuery = null, string itemIdToQuery = null, string sharedFolderName = null, string sharedFolderLogicalPath = null) {
+	void fetchOneDriveDeltaAPIResponse(Item sharedFolderShortcut = Item.init, string sharedFolderLogicalPath = null) {
+		string driveIdToQuery = sharedFolderShortcut.remoteDriveId;
+		string itemIdToQuery = sharedFolderShortcut.remoteId;
+		string sharedFolderName = sharedFolderShortcut.name;
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -1694,6 +1703,28 @@ class SyncEngine {
 		currentSharedFolderOwnerPath = "";
 		currentSharedFolderOwnerPathResolved = false;
 
+		// Issue #4025: validate the selected shortcut before applying default account IDs.
+		// The caller already computed the recipient-side path from the exact shortcut.
+		// A second shortcut to the same owner item cannot be reconciled independently
+		// because owner-side database item identities are shared between those shortcuts.
+		if (sharedFolderShortcut.type != ItemType.none) {
+			Item remoteEntryItem;
+			Item ownerFolder;
+			if (sharedFolderShortcut.type != ItemType.remote || sharedFolderShortcut.remoteType != ItemType.dir ||
+				strip(driveIdToQuery).empty || strip(itemIdToQuery).empty || sharedFolderName.empty ||
+				sharedFolderShortcut.driveId.empty || sharedFolderShortcut.id.empty ||
+				sharedFolderLogicalPath.empty || sharedFolderLogicalPath == "." || sharedFolderLogicalPath == "/" ||
+				!itemDB.selectRemoteTypeByRemoteDriveId(driveIdToQuery, itemIdToQuery, remoteEntryItem, true) ||
+				remoteEntryItem.driveId != sharedFolderShortcut.driveId || remoteEntryItem.id != sharedFolderShortcut.id ||
+				remoteEntryItem.remoteType != ItemType.dir || remoteEntryItem.name != sharedFolderName ||
+				remoteEntryItem.parentId != sharedFolderShortcut.parentId ||
+				!itemDB.selectById(driveIdToQuery, itemIdToQuery, ownerFolder) ||
+				(ownerFolder.type != ItemType.dir && ownerFolder.type != ItemType.root)) {
+				addLogEntry(format("ERROR: Cannot resolve a unique and consistent Shared Folder database association for '%s' (owner drive ID: %s, item ID: %s). Aborting to prevent incorrect reconciliation.", sharedFolderLogicalPath, driveIdToQuery, itemIdToQuery), ["error", "notify"]);
+				forceExit();
+			}
+		}
+
 		// Was a driveId provided as an input
 		if (strip(driveIdToQuery).empty) {
 			// No provided driveId to query, use the account default
@@ -1745,11 +1776,11 @@ class SyncEngine {
 		//    Skipping path - excluded by sync_list config: Sub Folder Share/Sub Folder 1/Sub Folder 2
 		//
 		// When using 'sync_list' potentially nothing is going to match, as, we are getting the 'whole' path from their 'root' , not just the folder shared with us
-		if (!sharedFolderName.empty) {
+		if (sharedFolderShortcut.type != ItemType.none) {
 			// When using 'sync_list' we need to do this
 			sharedFolderDeltaGeneration = true;
 			currentSharedFolderName = sharedFolderName;
-			currentSharedFolderLogicalPath = sharedFolderLogicalPath.empty ? sharedFolderName : sharedFolderLogicalPath;
+			currentSharedFolderLogicalPath = sharedFolderLogicalPath;
 			if (debugLogging) {addLogEntry("Current shared-folder logical path for generated delta processing: " ~ currentSharedFolderLogicalPath, ["debug"]);}
 			generatedSimulatedDeltaResponse = true;
 		}
@@ -1794,7 +1825,7 @@ class SyncEngine {
 				currentDeltaLink = null;
 			} else {
 				// Try and get the current Delta Link from the internal cache, this saves a DB I/O call
-				currentDeltaLink = getDeltaLinkFromCache(deltaLinkInfo, driveIdToQuery);
+				currentDeltaLink = getDeltaLinkFromCache(deltaLinkInfo, driveIdToQuery, itemIdToQuery);
 
 				// Is currentDeltaLink empty (no cached entry found) ?
 				if (currentDeltaLink.empty) {
@@ -2161,30 +2192,10 @@ class SyncEngine {
 				pathToQuery = appConfig.getValueString("single_directory");
 			}
 
-			// We could also be syncing a Shared Folder of some description - is this empty?
-			if (!sharedFolderName.empty) {
-				// We need to build 'pathToQuery' to support Shared Folders being anywhere in the directory structure (#2824)
-				// Is the itemIdToQuery in the database? If this is not there, we cannot build the path
-				if (itemDB.idInLocalDatabase(driveIdToQuery, itemIdToQuery)) {
-					// The entries are in our DB, but we need to use our Drive details to compute the actual local path the the point of the 'remote' record and DB Tie Record
-					Item remoteEntryItem;
-					itemDB.selectByRemoteEntryByName(sharedFolderName, remoteEntryItem);
-
-					// Use the 'remote' item type DB entry to calculate the local path of this item, which then will match the path online for this Shared Folder
-					string computedLocalPathToQuery = computeItemPath(remoteEntryItem.driveId, remoteEntryItem.id);
-					// If we have a computed path, use it, else use 'sharedFolderName'
-					if (!computedLocalPathToQuery.empty) {
-						// computedLocalPathToQuery is not empty
-						pathToQuery = computedLocalPathToQuery;
-					} else {
-						// computedLocalPathToQuery is empty
-						pathToQuery = sharedFolderName;
-					}
-				} else {
-					// shared folder details are not even in the database ... fall back to this
-					pathToQuery = sharedFolderName;
-				}
-				// At this point we have either calculated the shared folder path, or not and can attempt to generate a /delta response from that path entry online
+			// Use the same verified recipient-side anchor for the online path query
+			// and generated-delta path mapping. Never look up a shortcut by name alone.
+			if (sharedFolderDeltaGeneration) {
+				pathToQuery = currentSharedFolderLogicalPath;
 			}
 
 			// Generate the simulated /delta view by walking /children and submit accepted items
@@ -2195,7 +2206,7 @@ class SyncEngine {
 			// applicability boundary (including .nosync protection), not on raw online presence.
 			// Capture the DB failure counter before collecting candidates or processing any JSON.
 			generatedDatabaseFailureCount = itemDB.getDatabaseFailureCount();
-			generatedEnumerationCompleted = generateDeltaResponse(pathToQuery, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount);
+			generatedEnumerationCompleted = generateDeltaResponse(pathToQuery, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount, driveIdToQuery, itemIdToQuery);
 
 			// Only a complete traversal may drain the final partial batch. A failed
 			// traversal keeps already reconciled batches but discards unprocessed JSON.
@@ -2900,22 +2911,24 @@ class SyncEngine {
 				if (!discardDeltaJSONItem) {
 					// Check applicability against 'skip_file', 'skip_dir' and 'sync_list'
 					bool excludedBySyncList = false;
-					discardDeltaJSONItem = checkJSONAgainstClientSideFiltering(onedriveJSONItem, &excludedBySyncList);
+					bool excludedBySkipDir = false;
+					discardDeltaJSONItem = checkJSONAgainstClientSideFiltering(onedriveJSONItem, &excludedBySyncList, &excludedBySkipDir);
 
 					// A tracked item moved from an included path to an excluded path still
 					// requires local reconciliation. Leave its remote identity untouched.
-					if (discardDeltaJSONItem && excludedBySyncList && syncListConfigured &&
+					if (discardDeltaJSONItem && ((excludedBySyncList && syncListConfigured) || excludedBySkipDir) &&
 						(isItemFile(onedriveJSONItem) || isItemFolder(onedriveJSONItem)) &&
 						hasId(onedriveJSONItem) && hasParentReferenceDriveId(onedriveJSONItem) && hasParentReferenceId(onedriveJSONItem)) {
 						Item trackedItem;
-						if (itemDB.selectById(objectParentDriveId, thisItemId, trackedItem) &&
+						if (itemDB.selectById(excludedBySkipDir ? normaliseDisplaySyncStatusDriveId(objectParentDriveId) : objectParentDriveId, thisItemId, trackedItem) &&
 							trackedItem.syncStatus == "Y" &&
 							((trackedItem.parentId != objectParentId) || (trackedItem.name != thisItemName))) {
 							string oldLocalPath = computeItemPath(trackedItem.driveId, trackedItem.id);
 							if (!oldLocalPath.empty &&
 								!selectiveSync.isPathExcludedViaSyncList(oldLocalPath) &&
+								(!excludedBySkipDir || !pathExcludedBySkipDir(isItemFolder(onedriveJSONItem) ? oldLocalPath : dirName(oldLocalPath))) &&
 								!pathIsProtectedByNoSync(oldLocalPath)) {
-								addLogEntry("Remote item moved outside sync_list scope; removing previously synced local item: " ~ oldLocalPath, ["verbose"]);
+								addLogEntry("Remote item moved outside " ~ (excludedBySkipDir ? "skip_dir" : "sync_list") ~ " scope; removing previously synced local item: " ~ oldLocalPath, ["verbose"]);
 								idsToDelete ~= [trackedItem.driveId, trackedItem.id, trackedItem.parentId];
 							}
 						}
@@ -3954,7 +3967,7 @@ class SyncEngine {
 				itemDB.setDeltaLink(deltaLinkCache.driveId, deltaLinkCache.itemId, deltaLinkCache.latestDeltaLink);
 
 				// Now that the DB is updated, when we perform the last examination of the most recent online data, cache this so this can be obtained this from memory
-				cacheLatestDeltaLink(deltaLinkInfo, deltaLinkCache.driveId, deltaLinkCache.latestDeltaLink);
+				cacheLatestDeltaLink(deltaLinkInfo, deltaLinkCache.driveId, deltaLinkCache.itemId, deltaLinkCache.latestDeltaLink);
 			}
 		} else {
 			// exitHandlerTriggered triggered
@@ -3968,8 +3981,8 @@ class SyncEngine {
 		}
 	}
 
-	// Function to add or update a key pair in the deltaLinkInfo array
-	void cacheLatestDeltaLink(ref DeltaLinkInfo deltaLinkInfo, string driveId, string latestDeltaLink) {
+	// Function to add or update the deltaLink for an enumeration scope
+	void cacheLatestDeltaLink(ref DeltaLinkInfo deltaLinkInfo, string driveId, string itemId, string latestDeltaLink) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -3981,12 +3994,13 @@ class SyncEngine {
 			displayFunctionProcessingStart(thisFunctionName, logKey);
 		}
 
-		if (driveId !in deltaLinkInfo) {
-			if (debugLogging) {addLogEntry("Added new latestDeltaLink entry: " ~ driveId ~ " -> " ~ latestDeltaLink, ["debug"]);}
+		auto scopeKey = DeltaLinkKey(driveId, itemId);
+		if (scopeKey !in deltaLinkInfo) {
+			if (debugLogging) {addLogEntry("Added new latestDeltaLink entry: " ~ driveId ~ " / " ~ itemId ~ " -> " ~ latestDeltaLink, ["debug"]);}
 		} else {
-			if (debugLogging) {addLogEntry("Updated latestDeltaLink entry for " ~ driveId ~ " from " ~ deltaLinkInfo[driveId] ~ " to " ~ latestDeltaLink, ["debug"]);}
+			if (debugLogging) {addLogEntry("Updated latestDeltaLink entry for " ~ driveId ~ " / " ~ itemId ~ " from " ~ deltaLinkInfo[scopeKey] ~ " to " ~ latestDeltaLink, ["debug"]);}
 		}
-		deltaLinkInfo[driveId] = latestDeltaLink;
+		deltaLinkInfo[scopeKey] = latestDeltaLink;
 
 		// Display function processing time if configured to do so
 		if (appConfig.getValueBool("display_processing_time") && debugLogging) {
@@ -3995,8 +4009,8 @@ class SyncEngine {
 		}
 	}
 
-	// Function to get the latestDeltaLink based on driveId
-	string getDeltaLinkFromCache(ref DeltaLinkInfo deltaLinkInfo, string driveId) {
+	// Function to get the latestDeltaLink for an enumeration scope
+	string getDeltaLinkFromCache(ref DeltaLinkInfo deltaLinkInfo, string driveId, string itemId) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -4009,8 +4023,9 @@ class SyncEngine {
 		}
 
 		string cachedDeltaLink;
-		if (driveId in deltaLinkInfo) {
-			cachedDeltaLink = deltaLinkInfo[driveId];
+		auto scopeKey = DeltaLinkKey(driveId, itemId);
+		if (scopeKey in deltaLinkInfo) {
+			cachedDeltaLink = deltaLinkInfo[scopeKey];
 		}
 
 		// Display function processing time if configured to do so
@@ -4215,10 +4230,6 @@ class SyncEngine {
 						// Return as no further action needed
 						return;
 					} else {
-						// item id is not in the database .. maybe a --resync ?
-						// file exists locally but is not in the sqlite database - maybe a failed download?
-						if (verboseLogging) {addLogEntry("Local item does not exist in local database - replacing with file from OneDrive - failed download?", ["verbose"]);}
-
 						// In a --resync scenario or if items.sqlite3 was deleted before startup,
 						// timestamps alone are not sufficient to decide that these are different files.
 						// If the content already matches the online item, reconcile metadata and DB
@@ -4239,8 +4250,14 @@ class SyncEngine {
 							return;
 						}
 
-						// Content differs. Do not rename the canonical file while merely queueing
-						// its replacement; downloadFileItem() preserves it only after validation.
+						// Issue #4021 - https://github.com/abraunegg/onedrive/issues/4021
+						// No matching content could be established; do not infer a failed download.
+						if (verboseLogging) {
+							addLogEntry((dryRun ? "DRY-RUN: Would queue" : "Queuing") ~ " OneDrive replacement for a local file without a matching database identity; matching content could not be established. The need for a safeBackup is evaluated before any actual replacement: " ~ newItemPath, ["verbose"]);
+						}
+
+						// Do not rename the canonical file while merely queueing its replacement;
+						// downloadFileItem() preserves it only after validation.
 					}
 				} else {
 					// Is the remote newer?
@@ -7909,10 +7926,25 @@ class SyncEngine {
 		return clientSideRuleExcludesPath;
 	}
 
+	// A directory excluded by skip_dir also excludes its descendants. Reuse the
+	// configured matcher at each directory boundary, not at file names.
+	private bool pathExcludedBySkipDir(string directoryPath) {
+		if (directoryPath.empty) return false;
+		string currentPath = buildNormalizedPath(directoryPath);
+		while (!currentPath.empty && currentPath != "." && currentPath != "/") {
+			if (selectiveSync.isDirNameExcluded(currentPath)) return true;
+			string parentPath = dirName(currentPath);
+			if (parentPath == currentPath) break;
+			currentPath = parentPath;
+		}
+		return false;
+	}
+
 	// Does this JSON item (as received from OneDrive API) get excluded from any operation based on any client side filtering rules?
 	// This function is used when we are fetching objects from the OneDrive API using a /children query to help speed up what object we query or when checking OneDrive Business Shared Files
-	bool checkJSONAgainstClientSideFiltering(JSONValue onedriveJSONItem, bool* excludedBySyncList = null) {
+	bool checkJSONAgainstClientSideFiltering(JSONValue onedriveJSONItem, bool* excludedBySyncList = null, bool* excludedBySkipDir = null) {
 		if (excludedBySyncList !is null) *excludedBySyncList = false;
+		if (excludedBySkipDir !is null) *excludedBySkipDir = false;
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -8011,8 +8043,34 @@ class SyncEngine {
 			}
 		}
 
+		// Native delta may report a moved item independently of its excluded parent.
+		// Use the current default-drive JSON path, not a possibly stale DB path.
+		bool checkedOnlineSkipDirPath = false;
+		if (excludedBySkipDir !is null && !appConfig.getValueString("skip_dir").empty &&
+			(isItemFolder(onedriveJSONItem) || isItemFile(onedriveJSONItem)) &&
+			normaliseDisplaySyncStatusDriveId(thisItemDriveId) == appConfig.defaultDriveId && hasParentReferencePath(onedriveJSONItem)) {
+			string parentPath = onedriveJSONItem["parentReference"]["path"].str;
+			auto rootSeparator = parentPath.indexOf(":");
+			if (rootSeparator != -1) {
+				parentPath = parentPath[rootSeparator + 1 .. $];
+				checkedOnlineSkipDirPath = parentPath.empty || startsWith(parentPath, "/");
+				if (containsURLEncodedItems(parentPath)) {
+					try { parentPath = decodeComponent(parentPath); }
+					catch (URIException exception) { checkedOnlineSkipDirPath = false; }
+				}
+				if (checkedOnlineSkipDirPath) {
+					string directoryPath = isItemFolder(onedriveJSONItem) ? parentPath ~ "/" ~ thisItemName : parentPath;
+					if (pathExcludedBySkipDir(directoryPath)) {
+						*excludedBySkipDir = true;
+						if (verboseLogging) {addLogEntry("Skipping path - excluded by skip_dir config: " ~ directoryPath, ["verbose"]);}
+						return true;
+					}
+				}
+			}
+		}
+
 		// Check if this is excluded by config option: skip_dir
-		if (!clientSideRuleExcludesPath) {
+		if (!clientSideRuleExcludesPath && !checkedOnlineSkipDirPath) {
 			// Is the item a folder?
 			if (isItemFolder(onedriveJSONItem)) {
 				// Only check path if config is != ""
@@ -9515,7 +9573,10 @@ class SyncEngine {
 					}
 				}
 
-				if (!uploadOnly && (localModifiedTime < onlineModifiedTime) && !trustDatabaseBaseline) {
+				// Issue #4017: an explicit local mirror must retain the local content,
+				// including during --resync when there is no trusted database baseline.
+				if (!uploadOnly && !(appConfig.getValueBool("local_first") && appConfig.getValueBool("mirror_local_state")) &&
+				    (localModifiedTime < onlineModifiedTime) && !trustDatabaseBaseline) {
 					// Online File is actually newer than the locally modified file, or we cannot
 					// safely prove that the online item is unchanged from our database baseline.
 					if (debugLogging) {
@@ -12240,12 +12301,12 @@ class SyncEngine {
 										// In order for the processing of the local item as a 'changed' item, unfortunately we need to save the online data of the existing online file to the local DB
 										saveItem(fileDetailsFromOneDrive);
 
-										// --upload-only --local-first selects the canonical local
-										// content regardless of online timestamps; use the existing
-										// modified-file upload and database/eTag handling.
-										if (uploadOnly) {
-											// Local-first always uploads; ordinary upload-only reaches here
-											// only when its local timestamp is not older than online.
+										// Issue #4017: --local-first --mirror-local-state also selects
+										// the canonical local content regardless of online timestamps.
+										// Use the existing modified-file upload and database/eTag handling.
+										if (uploadOnly || (appConfig.getValueBool("local_first") && appConfig.getValueBool("mirror_local_state"))) {
+											// Ordinary upload-only reaches here only when its local timestamp
+											// is not older than online; explicit local authority always uploads.
 											uploadChangedLocalFileToOneDrive([changedItemParentDriveId, changedItemId, fileToUpload]);
 										} else {
 											// Which file is technically newer? The local file or the remote file?
@@ -12754,6 +12815,14 @@ class SyncEngine {
 		return uploadFailed;
 	}
 
+	// SharePoint document replacements can fail when the session carries a client timestamp.
+	// Keep the timestamp for new files, other account types and TXT/CSV replacements.
+	private bool includeFileSystemInfoInUploadSession(string filename, string targetItemId) {
+		if ((appConfig.accountType != "documentLibrary") || targetItemId.empty) return true;
+		string fileExtension = toLower(extension(filename));
+		return (fileExtension == ".txt") || (fileExtension == ".csv");
+	}
+
 	// Create the OneDrive Upload Session
 	JSONValue createSessionForFileUpload(OneDriveApi activeOneDriveApiInstance, string fileToUpload, string parentDriveId, string parentId, string filename, string eTag, string threadUploadSessionFilePath, string targetItemId = null) {
 		// Function Start Time
@@ -12793,18 +12862,20 @@ class SyncEngine {
 		}
 		localFileLastModifiedTime.fracSecs = Duration.zero;
 
-		// Construct the fileSystemInfo JSON component needed to create the Upload Session
-		JSONValue fileSystemInfo = [
-				"item": JSONValue([
-					"@microsoft.graph.conflictBehavior": JSONValue("replace"),
-					"fileSystemInfo": JSONValue([
-						"lastModifiedDateTime": localFileLastModifiedTime.toISOExtString()
-					])
-				])
-			];
+		// Construct the upload session request, including the timestamp only when appropriate.
+		JSONValue sessionRequest = [
+			"item": JSONValue([
+				"@microsoft.graph.conflictBehavior": JSONValue("replace")
+			])
+		];
+		if (includeFileSystemInfoInUploadSession(filename, targetItemId)) {
+			sessionRequest["item"]["fileSystemInfo"] = JSONValue([
+				"lastModifiedDateTime": localFileLastModifiedTime.toISOExtString()
+			]);
+		}
 
 		// Try to create the upload session for this file
-		uploadSession = activeOneDriveApiInstance.createUploadSession(parentDriveId, parentId, filename, eTag, fileSystemInfo, targetItemId);
+		uploadSession = activeOneDriveApiInstance.createUploadSession(parentDriveId, parentId, filename, eTag, sessionRequest, targetItemId);
 
 		if (uploadSession.type() == JSONType.object) {
 			// a valid session object was created
@@ -13480,6 +13551,10 @@ class SyncEngine {
 								// Get the DB entry for this 'remote' item
 								itemDB.selectRemoteTypeByRemoteDriveId(itemToDelete.driveId, itemToDelete.id, remoteShortcutLinkItem);
 							}
+
+							// A successful shortcut deletion may have retired this queued item or descendant.
+							// Never send an owner-side delete using a stale DB item.
+							if ((remoteShortcutLinkItem.type != ItemType.remote) && !itemDB.idInLocalDatabase(itemToDelete.driveId, itemToDelete.id)) return;
 						}
 
 						// We potentially now have the correct details to delete in our account
@@ -13488,18 +13563,6 @@ class SyncEngine {
 							if (debugLogging) {addLogEntry("remoteShortcutLinkItem: " ~ to!string(remoteShortcutLinkItem), ["debug"]);}
 							// Set actualItemToDelete to this data
 							actualItemToDelete = remoteShortcutLinkItem;
-
-							// Delete the shortcut reference in the local database
-							if (appConfig.accountType == "personal") {
-								// Personal Shared Folder deletion message
-								if (debugLogging) {addLogEntry("Deleted OneDrive Personal Shared Folder 'Shortcut Link'", ["debug"]);}
-							} else {
-								// Business Shared Folder deletion message
-								if (debugLogging) {addLogEntry("Deleted OneDrive Business Shared Folder 'Shortcut Link'", ["debug"]);}
-							}
-
-							// Perform action deletion from database
-							itemDB.deleteById(remoteShortcutLinkItem.driveId, remoteShortcutLinkItem.id);
 						} else {
 							// No data was returned, use the original data
 							actualItemToDelete = itemToDelete;
@@ -13511,6 +13574,7 @@ class SyncEngine {
 
 					// Track if the remote delete operation completed successfully before removing the item from the local database
 					bool onlineDeleteCompleted = false;
+					bool onlineDeleteAttempted = false;
 
 					// Try the online deletion using the 'actualItemToDelete' values
 					try {
@@ -13518,6 +13582,7 @@ class SyncEngine {
 						uploadDeletedItemOneDriveApiInstance = new OneDriveApi(appConfig);
 						uploadDeletedItemOneDriveApiInstance.initialise();
 
+						onlineDeleteAttempted = true;
 						if (!permanentDelete) {
 							// Perform the delete via the default OneDrive API instance
 							uploadDeletedItemOneDriveApiInstance.deleteById(actualItemToDelete.driveId, actualItemToDelete.id);
@@ -13526,15 +13591,18 @@ class SyncEngine {
 							uploadDeletedItemOneDriveApiInstance.permanentDeleteById(actualItemToDelete.driveId, actualItemToDelete.id);
 						}
 
-						// The OneDrive API call returned without exception
-						onlineDeleteCompleted = true;
-						addLogEntry("Successfully deleted item from Microsoft OneDrive: " ~ path, fileTransferNotifications());
+						// The API wrapper may return without exception on a forced transfer abort.
+						// Retain the association if completion is uncertain.
+						onlineDeleteCompleted = !(exitHandlerTriggered && appConfig.getValueBool("force_xfer_abort"));
+						if (onlineDeleteCompleted) {
+							addLogEntry("Successfully deleted item from Microsoft OneDrive: " ~ path, fileTransferNotifications());
+						}
 
 						// OneDrive API Instance Cleanup - Shutdown API, free curl object and memory
 						uploadDeletedItemOneDriveApiInstance.releaseCurlEngine();
 						uploadDeletedItemOneDriveApiInstance = null;
 					} catch (OneDriveException e) {
-						if (e.httpStatusCode == 404) {
+						if (onlineDeleteAttempted && e.httpStatusCode == 404) {
 							// item.id, item.eTag could not be found on the specified driveId
 							if (verboseLogging) {addLogEntry("OneDrive reported: The resource could not be found to be deleted.", ["verbose"]);}
 							// A 404 is considered successful for local cleanup because the item is already absent online
@@ -13550,24 +13618,18 @@ class SyncEngine {
 						uploadDeletedItemOneDriveApiInstance = null;
 					}
 
-					// Delete the reference in the local database - use the original input, but only after a successful remote delete
+					// Retire all shared folder associations only after successful remote deletion
+					// (or confirmed absence). Keep the ordinary item deletion behaviour unchanged.
 					if (onlineDeleteCompleted) {
-						itemDB.deleteById(itemToDelete.driveId, itemToDelete.id);
+						if (remoteShortcutLinkItem.type == ItemType.remote) {
+							// Remove the shortcut, owner-side tracking and any unused synthetic root atomically.
+							if (debugLogging) {addLogEntry("Removing OneDrive Shared Folder 'Shortcut Link' and associated database records", ["debug"]);}
+							itemDB.deleteSharedFolderShortcut(itemToDelete, remoteShortcutLinkItem);
+						} else {
+							itemDB.deleteById(itemToDelete.driveId, itemToDelete.id);
+						}
 					} else {
 						addLogEntry("WARNING: Retaining local database entry because remote delete did not complete: " ~ path);
-					}
-
-					// Was the original item a 'Shared Folder' ?
-					if (remoteShortcutLinkItem.type == ItemType.remote) {
-						// Are there any other 'children' for itemToDelete parent ... this parent may have other Shared Folders added to our account that we have not removed ..
-						Item[] remainingChildren;
-						remainingChildren ~= itemDB.selectChildren(itemToDelete.driveId, itemToDelete.parentId);
-
-						// Only if there are zero children for this parent item, remove the 'root' record
-						if (count(remainingChildren) == 0) {
-							// No more children for this parental object
-							itemDB.deleteById(itemToDelete.driveId, itemToDelete.parentId);
-						}
 					}
 				} else {
 					// log that this is a dry-run activity
@@ -14442,7 +14504,7 @@ class SyncEngine {
 	// Enumerate /children in bounded batches. Return true only after the complete required
 	// recursive traversal succeeds; the caller separately validates JSON processing and
 	// DB operations before confirming absence. A partial response is not an empty inventory.
-	bool generateDeltaResponse(string pathToQuery, ref long jsonItemsReceived, ref long generatedDeltaItemsSubmittedForProcessing, ref long generatedDeltaBatchesProcessed, long responseBundleCount) {
+	bool generateDeltaResponse(string pathToQuery, ref long jsonItemsReceived, ref long generatedDeltaItemsSubmittedForProcessing, ref long generatedDeltaBatchesProcessed, long responseBundleCount, string expectedDriveId, string expectedItemId) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -14543,6 +14605,15 @@ class SyncEngine {
 			if (searchItem.driveId != appConfig.defaultDriveId) {
 				searchItem.driveId = testProvidedDriveIdForLengthIssue(searchItem.driveId);
 			}
+		}
+
+		// Issue #4025: the online path must still refer to the selected owner item.
+		// Validate after the existing Personal drive ID normalisation and before
+		// capturing absence candidates or processing any generated JSON.
+		if (sharedFolderDeltaGeneration && (searchItem.driveId != expectedDriveId || searchItem.id != expectedItemId)) {
+			addLogEntry(format("ERROR: The online Shared Folder path '%s' resolved to drive ID %s and item ID %s, expected drive ID %s and item ID %s. Aborting to prevent incorrect reconciliation.", pathToQuery, searchItem.driveId, searchItem.id, expectedDriveId, expectedItemId), ["error", "notify"]);
+			generateDeltaResponseOneDriveApiInstance.releaseCurlEngine();
+			forceExit();
 		}
 
 		// Capture the existing subtree before online enumeration, using the verified drive
@@ -17165,7 +17236,8 @@ class SyncEngine {
 				}
 			}
 
-			bool liveItemExcluded = checkJSONAgainstClientSideFiltering(onedriveJSONItem);
+			bool excludedBySkipDir = false;
+			bool liveItemExcluded = checkJSONAgainstClientSideFiltering(onedriveJSONItem, null, &excludedBySkipDir);
 			bool existingPathExcluded = true;
 			if (existingDBEntry && !existingItemPath.empty) {
 				existingPathExcluded = checkPathAgainstClientSideFiltering(existingItemPath);

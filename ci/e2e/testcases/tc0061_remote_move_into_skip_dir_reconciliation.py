@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import os
+import re
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from testcases.monitor_case_base import MonitorModeTestCaseBase
+from testcases.remote_move_identity import snapshot_remote_identities, check_remote_identity_transition
 from framework.context import E2EContext
 from framework.manifest import build_manifest, write_manifest
 from framework.result import TestResult
@@ -132,6 +136,22 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
         archive_relative = f"{root_name}/Pictures/Archive"
         archive_2025_relative = f"{archive_relative}/2025"
         skipped_relative = archive_relative
+        # Separate small native-delta scope avoids downloading the realistic fixtures twice.
+        native_scope = f"{root_name}/Native"
+        native_archive = f"{native_scope}/Archive"
+        album_source = f"{native_scope}/Album"
+        album_destination = f"{native_archive}/Album"
+        album_payload = {f"{album_source}/top.txt": "TC0061 directory move\n",
+                         f"{album_source}/Nested/child.txt": "TC0061 nested payload\n"}
+        album_paths = [album_source, f"{album_source}/Nested", f"{album_source}/EmptyChild", *album_payload]
+        native_anchor = f"{native_scope}/anchor.txt"
+        native_control = f"{native_archive}/local-only.txt"
+        status_only_dir = f"{native_archive}/StatusOnly/Nested"
+        status_only_file = f"{status_only_dir}/status.txt"
+        status_only_content = "Excluded online status control\n"
+        native_sync_root = case_work_dir / "native-skip-client-syncroot"
+        native_conf = case_work_dir / "conf-native-skip-client"
+        reset_directory(native_sync_root)
 
         # Keep one file behind in DCIM to model Norbert's clarified case:
         # only selected files are moved out to the skipped archive path, while
@@ -180,7 +200,7 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
 
         context.prepare_minimal_config_dir(
             linux_conf,
-            self._build_skip_config_text(linux_sync_root, skipped_relative),
+            self._build_skip_config_text(linux_sync_root, f"{skipped_relative}|{native_archive}"),
         )
         context.prepare_minimal_config_dir(
             mutator_conf,
@@ -191,8 +211,16 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             self._build_unfiltered_config_text(verify_sync_root),
         )
 
-        for relative_path, content in source_files.items():
+        context.prepare_minimal_config_dir(
+            native_conf,
+            self._build_skip_config_text(native_sync_root, native_archive)
+            .replace('bypass_data_preservation = "true"', 'bypass_data_preservation = "false"')
+            .replace("linux-skip-client-app-logs", "native-skip-client-app-logs"),
+        )
+        write_text_file(native_conf / "sync_list", f"/{native_scope}/\n")
+        for relative_path, content in {**source_files, **album_payload, native_anchor: "Native anchor\n"}.items():
             write_text_file(linux_sync_root / relative_path, content)
+        (linux_sync_root / album_source / "EmptyChild").mkdir(parents=True, exist_ok=True)
         generated_xlsx = create_random_xlsx_pair(
             xlsx_source_path,
             xlsx_seed,
@@ -219,6 +247,9 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             "mutator_prepare_archive": (case_log_dir / "phase2b_mutator_prepare_archive_stdout.log", case_log_dir / "phase2b_mutator_prepare_archive_stderr.log"),
             "mutator_monitor": (case_log_dir / "phase3_mutator_monitor_stdout.log", case_log_dir / "phase3_mutator_monitor_stderr.log"),
             "reconcile": (case_log_dir / "phase4_linux_skip_reconcile_stdout.log", case_log_dir / "phase4_linux_skip_reconcile_stderr.log"),
+            **{phase: (case_log_dir / f"{phase}_stdout.log", case_log_dir / f"{phase}_stderr.log")
+               for phase in ("native_baseline", "native_status_baseline", "status_seed", "native_status_excluded",
+                             "native_status_pending_move", "native_reconcile", "native_repeat", "native_status_converged")},
             "verify": (case_log_dir / "phase5_remote_truth_verify_stdout.log", case_log_dir / "phase5_remote_truth_verify_stderr.log"),
         }
 
@@ -232,10 +263,15 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             str(verify_manifest_file),
             str(metadata_file),
             str(mutator_app_log_dir),
+            str(native_conf / "sync_list"),
         ]
 
         details: dict[str, object] = {
             "root_name": root_name,
+            "native_scope": native_scope,
+            "native_archive": native_archive,
+            "album_source": album_source,
+            "album_destination": album_destination,
             "dcim_relative": dcim_relative,
             "archive_relative": archive_relative,
             "archive_2025_relative": archive_2025_relative,
@@ -431,6 +467,7 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
         # create any destination files here; the file moves themselves must be
         # produced by monitor-mode local move handling.
         (mutator_sync_root / archive_2025_relative).mkdir(parents=True, exist_ok=True)
+        (mutator_sync_root / native_archive).mkdir(parents=True, exist_ok=True)
         mutator_prepare_archive_command = [
             context.onedrive_bin,
             "--display-running-config",
@@ -466,6 +503,81 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
         if pdf_pair_any_exists(mutator_pdf_destination_path):
             self._write_metadata(metadata_file, details)
             return self.fail_result(self.case_id, self.name, f"Mutator PDF destination unexpectedly exists before monitor move: {pdf_destination_relative}", artifacts, details)
+
+        # Native receiver: broad sync_list isolates this small subtree, but includes
+        # BOTH move locations. Only skip_dir excludes the destination.
+        native_command = [context.onedrive_bin, "--display-running-config", "--sync",
+                          "--verbose", "--verbose", "--confdir", str(native_conf)]
+        native_baseline = self._run_phase(
+            context=context, command=native_command + ["--download-only", "--resync", "--resync-auth"],
+            stdout_file=phase_files["native_baseline"][0], stderr_file=phase_files["native_baseline"][1],
+            details=details, detail_key="native_baseline",
+        )
+        try:
+            mutator_before = snapshot_remote_identities(mutator_conf / "items.sqlite3", root_name)
+            native_before = snapshot_remote_identities(native_conf / "items.sqlite3", root_name)
+            if native_baseline.returncode != 0:
+                raise RuntimeError("Native baseline failed")
+            if not all(path in mutator_before and native_before.get(path) == mutator_before[path] for path in album_paths):
+                raise RuntimeError("Missing original tracked directory/descendant IDs")
+            if not all((native_sync_root / path).read_text(encoding="utf-8") == content for path, content in album_payload.items()):
+                raise RuntimeError("Native baseline content mismatch")
+            if not (native_sync_root / album_source / "EmptyChild").is_dir() or (native_sync_root / native_archive).exists():
+                raise RuntimeError("Native baseline missing empty directory or downloaded excluded archive")
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+            self._write_metadata(metadata_file, details)
+            return self.fail_result(self.case_id, self.name, str(error), artifacts, details)
+        write_text_file(native_sync_root / native_control, "Excluded local data must survive\n")
+
+        # Status must use the same skip_dir ancestor evaluation as native delta.
+        # Keep the receiver's cursor unchanged so the excluded-only changes are
+        # still pending when the subsequent tracked directory move is assessed.
+        status_command = ["--display-sync-status" if arg == "--sync" else arg for arg in native_command]
+
+        def check_native_status(phase: str, pending_move: bool = False, expect_excluded: bool = False) -> list[str]:
+            result = self._run_phase(
+                context=context, command=status_command,
+                stdout_file=phase_files[phase][0], stderr_file=phase_files[phase][1],
+                details=details, detail_key=phase,
+            )
+            output = result.stdout + "\n" + result.stderr
+            expected_status = "NOT IN SYNC" if pending_move else "IN SYNC"
+            failures = []
+            if result.returncode != 0 or f"Overall status: {expected_status}" not in output:
+                failures.append(f"{phase}: expected {expected_status}")
+            if "No pending local changes detected." not in output:
+                failures.append(f"{phase}: unexpected pending local changes")
+            if pending_move:
+                for label, value in (("Pending remote items", 1), ("Deleted items", 0), ("New files", 0),
+                                     ("New directories", 0), ("Files requiring download", 0), ("Moved or renamed items", 1)):
+                    if not re.search(rf"^(?:DEBUG:\s*)?\s*{re.escape(label)}:\s+{value}\s*$", output, re.MULTILINE):
+                        failures.append(f"{phase}: expected {label}: {value}")
+                if "Approximate download data:" in output:
+                    failures.append(f"{phase}: unexpected download estimate")
+            elif "No pending remote changes detected." not in output:
+                failures.append(f"{phase}: unexpected pending remote changes")
+            # The nested directory and its file each produce the same parent-path
+            # exclusion diagnostic. Require both so an empty delta cannot pass.
+            if expect_excluded and output.count(f"Skipping path - excluded by skip_dir config: /{status_only_dir}\n") < 2:
+                failures.append(f"{phase}: excluded directory/file delta evidence missing")
+            details[f"{phase}_failures"] = failures
+            return failures
+
+        status_failures = check_native_status("native_status_baseline")
+        if not status_failures:
+            write_text_file(mutator_sync_root / status_only_file, status_only_content)
+            status_seed = self._run_phase(
+                context=context, command=mutator_prepare_archive_command + ["--upload-only"],
+                stdout_file=phase_files["status_seed"][0], stderr_file=phase_files["status_seed"][1],
+                details=details, detail_key="status_seed",
+            )
+            if status_seed.returncode != 0:
+                status_failures.append("Failed to seed excluded online status control")
+            else:
+                status_failures.extend(check_native_status("native_status_excluded", expect_excluded=True))
+        if status_failures:
+            self._write_metadata(metadata_file, details)
+            return self.fail_result(self.case_id, self.name, "; ".join(status_failures), artifacts, details)
 
         # Phase 3: run the mutator as a real synced endpoint in --monitor mode,
         # then move the local files while monitor is active. This avoids the
@@ -615,6 +727,17 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
                 )
                 mutator_post_move_log_segment += image_move_segment
 
+            album_move_processed = False
+            if all(move_results.get(relative, False) for relative in sorted(moved_source_files)) and xlsx_move_processed and pdf_move_processed and image_move_processed:
+                current_log_offset = len(self._read_stdout(phase_files["mutator_monitor"][0]))
+                (mutator_sync_root / album_source).rename(mutator_sync_root / album_destination)
+                album_move_processed, album_segment = self._wait_for_stdout_growth_patterns(
+                    phase_files["mutator_monitor"][0], start_offset=current_log_offset,
+                    required_patterns=[f"[M] Local item moved: ./{album_source} -> ./{album_destination}",
+                                       f"Moving ./{album_source} to ./{album_destination}"],
+                )
+                mutator_post_move_log_segment += album_segment
+            details["mutator_album_move_processed"] = album_move_processed
             details["mutator_source_files_exist_after_local_move"] = {
                 relative: (mutator_sync_root / relative).exists() for relative in source_files
             }
@@ -653,6 +776,7 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
                 and xlsx_move_processed
                 and pdf_move_processed
                 and image_move_processed
+                and album_move_processed
                 and not details["mutator_xlsx_destination_validation_error"]
                 and not details["mutator_pdf_destination_validation_error"]
                 and not details["mutator_image_destination_validation_error"]
@@ -703,6 +827,47 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
             details=details,
             detail_key="phase4_linux_skip_reconcile",
         )
+
+        # Native reconciliation uses the original database, no resync or single-directory.
+        native_failures = check_native_status("native_status_pending_move", pending_move=True, expect_excluded=True)
+        for phase in ("native_reconcile", "native_repeat"):
+            result = self._run_phase(
+                context=context, command=native_command,
+                stdout_file=phase_files[phase][0], stderr_file=phase_files[phase][1],
+                details=details, detail_key=phase,
+            )
+            output = result.stdout + "\n" + result.stderr
+            if result.returncode != 0 or "Processing API Response Bundle:" not in output or "Finished processing self generated /delta" in output:
+                native_failures.append(f"{phase}: native delta did not complete successfully")
+            if not re.search(r"Config option 'download_only'\s*=\s*false", output) or not re.search(r"Config option 'resync'\s*=\s*false", output):
+                native_failures.append(f"{phase}: receiver was not an ordinary bidirectional sync")
+            if phase == "native_reconcile" and not re.search(
+                r"Remote item moved outside skip_dir scope; removing previously synced local item: (?:\./)?" + re.escape(album_source) + r"(?:\s|$)", output
+            ):
+                native_failures.append(f"{phase}: missing skip_dir scope-exit diagnostic")
+            if any(marker in output for marker in ("Deleting item from Microsoft OneDrive:", "Uploading new file:", "Uploading modified file:", "Uploading changed file:", "New directories to create on Microsoft OneDrive:", "New items to upload to Microsoft OneDrive:")):
+                native_failures.append(f"{phase}: unexpected online mutation")
+            if (native_sync_root / album_source).exists() or (native_sync_root / album_destination).exists() or self._list_files_under(native_sync_root / native_archive) != ["local-only.txt"]:
+                native_failures.append(f"{phase}: stale source or excluded destination exists locally")
+            try:
+                for relative, content in ((native_anchor, "Native anchor\n"), (native_control, "Excluded local data must survive\n")):
+                    if (native_sync_root / relative).read_text(encoding="utf-8") != content:
+                        native_failures.append(f"{phase}: control content changed: {relative}")
+                with closing(sqlite3.connect(f"file:{native_conf / 'items.sqlite3'}?mode=ro", uri=True)) as db:
+                    stale = [item_id for drive_id, item_id in (native_before[path] for path in album_paths)
+                             if db.execute("SELECT 1 FROM item WHERE driveId=? AND id=?", (drive_id, item_id)).fetchone()]
+                    details[f"{phase}_stale_ids"] = stale
+                    if stale or db.execute("PRAGMA integrity_check").fetchone() != ("ok",) or db.execute("PRAGMA foreign_key_check").fetchall():
+                        native_failures.append(f"{phase}: stale identities or SQLite integrity failure")
+                if snapshot_remote_identities(native_conf / "items.sqlite3", root_name).get(native_archive):
+                    native_failures.append(f"{phase}: excluded archive tracked")
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+                native_failures.append(f"{phase}: {error}")
+            if native_failures:
+                break
+
+        if not native_failures:
+            native_failures.extend(check_native_status("native_status_converged"))
 
         # Phase 5: unfiltered verification only. This phase intentionally does not
         # use skip_dir because its purpose is to prove the remote truth still has
@@ -784,7 +949,24 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
         )
         self._write_metadata(metadata_file, details)
 
-        failures: list[str] = []
+        failures: list[str] = native_failures
+        if (linux_sync_root / album_source).exists() or (linux_sync_root / native_archive).exists():
+            failures.append("Generated reconciliation retained stale album or downloaded its excluded destination")
+        try:
+            mutator_after = snapshot_remote_identities(mutator_conf / "items.sqlite3", root_name)
+            remote_after = snapshot_remote_identities(verify_conf / "items.sqlite3", root_name)
+            transitions = [(path, path.replace(album_source, album_destination, 1)) for path in album_paths]
+            failures.extend(check_remote_identity_transition(mutator_before, mutator_after, remote_after, transitions, preserve_identity=True))
+            for relative, content in album_payload.items():
+                destination = relative.replace(album_source, album_destination, 1)
+                if (verify_sync_root / destination).read_text(encoding="utf-8") != content:
+                    failures.append(f"Remote album content mismatch: {destination}")
+            if (verify_sync_root / status_only_file).read_text(encoding="utf-8") != status_only_content:
+                failures.append("Remote excluded status control content changed")
+            if (verify_sync_root / album_source).exists() or not (verify_sync_root / album_destination / "EmptyChild").is_dir() or (verify_sync_root / native_control).exists():
+                failures.append("Remote album tree or excluded local control incorrect")
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+            failures.append(f"Remote album identity/payload verification: {error}")
         if reconcile_result.returncode != 0:
             failures.append(f"Linux skip_dir reconciliation failed with status {reconcile_result.returncode}")
         if verify_result.returncode != 0:
@@ -880,6 +1062,7 @@ class TestCase0061RemoteMoveIntoSkipDirReconciliation(MonitorModeTestCaseBase):
         if details["linux_archive_dir_files_after_reconcile"]:
             failures.append(f"Linux skip client contains files under skipped archive directory: {details['linux_archive_dir_files_after_reconcile']}")
 
+        self._write_metadata(metadata_file, details)
         if failures:
             return self.fail_result(self.case_id, self.name, "; ".join(failures), artifacts, details)
 

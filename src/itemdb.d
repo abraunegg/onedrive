@@ -245,7 +245,6 @@ final class ItemDatabase {
 	string selectItemByRemoteIdStmt;
 	string selectItemByRemoteDriveIdStmt;
 	string selectItemByParentIdStmt;
-	string selectRemoteTypeByNameStmt;
 	string selectRemoteTypeByRemoteDriveIdStmt;
 	string deleteItemByIdStmt;
 	bool databaseInitialised = false;
@@ -419,12 +418,6 @@ final class ItemDatabase {
 			SELECT *
 			FROM item
 			WHERE remoteDriveId = ?1
-		";
-		selectRemoteTypeByNameStmt = "
-			SELECT *
-			FROM item
-			WHERE type = 'remote'
-			AND name = ?1
 		";
 		selectRemoteTypeByRemoteDriveIdStmt = "
 			SELECT *
@@ -836,28 +829,10 @@ final class ItemDatabase {
 		}
 	}
 	
-	// This should return the 'remote' DB entry for the given 'name'
-	bool selectByRemoteEntryByName(const(char)[] entryName, out Item item) {
-		synchronized(databaseLock) {
-			auto p = db.prepare(selectRemoteTypeByNameStmt);
-			scope(exit) p.finalise(); // Ensure that the prepared statement is finalised after execution.
-			try {
-				p.bind(1, entryName);
-				auto r = p.exec();
-				if (!r.empty) {
-					item = buildItem(r);
-					return true;
-				}
-			} catch (SqliteException exception) {
-				// Handle the error appropriately
-				detailSQLErrorMessage(exception);
-			}
-			return false;
-		}
-	}
-
-	// This should return the 'remote' DB entry for the given 'remoteDriveId' and 'remoteId'
-	bool selectRemoteTypeByRemoteDriveId(const(char)[] remoteDriveId, const(char)[] remoteId, out Item item) {
+	// This should return the 'remote' DB entry for the given 'remoteDriveId' and 'remoteId'.
+	// Generated delta requires a unique shortcut: the owner's subtree is stored only once.
+	// Keep the existing first-match behaviour for other callers.
+	bool selectRemoteTypeByRemoteDriveId(const(char)[] remoteDriveId, const(char)[] remoteId, out Item item, bool requireUnique = false) {
 		synchronized(databaseLock) {
 			auto p = db.prepare(selectRemoteTypeByRemoteDriveIdStmt);
 			scope(exit) p.finalise(); // Ensure that the prepared statement is finalised after execution.
@@ -866,7 +841,12 @@ final class ItemDatabase {
 				p.bind(2, remoteId);
 				auto r = p.exec();
 				if (!r.empty) {
-					item = buildItem(r);
+					Item candidate = buildItem(r);
+					if (requireUnique) {
+						r.step();
+						if (!r.empty) return false;
+					}
+					item = candidate;
 					return true;
 				}
 			} catch (SqliteException exception) {
@@ -983,6 +963,35 @@ final class ItemDatabase {
 				p.exec();
 			} catch (SqliteException exception) {
 				// Handle the error appropriately
+				detailSQLErrorMessage(exception);
+			}
+		}
+	}
+
+	// Retire a successfully deleted shared-folder shortcut and its owner-side tracking
+	// in a single SQLite statement. An interruption must not leave the owner-side row
+	// without its shortcut association, as a subsequent delete could target the owner.
+	void deleteSharedFolderShortcut(const ref Item sharedFolder, const ref Item shortcut) {
+		synchronized(databaseLock) {
+			auto p = db.prepare("
+				DELETE FROM item
+				WHERE (driveId = ?1 AND id = ?2)
+				   OR (driveId = ?3 AND id = ?4)
+				   OR (driveId = ?1 AND id = ?5 AND type = 'root'
+				       AND NOT EXISTS (SELECT 1 FROM item AS child
+				                       WHERE child.driveId = ?1 AND child.parentId = ?5 AND child.id <> ?2)
+				       AND NOT EXISTS (SELECT 1 FROM item AS link
+				                       WHERE link.type = 'remote' AND link.remoteDriveId = ?1 AND link.remoteId = ?5))
+			");
+			scope(exit) p.finalise();
+			try {
+				p.bind(1, sharedFolder.driveId);
+				p.bind(2, sharedFolder.id);
+				p.bind(3, shortcut.driveId);
+				p.bind(4, shortcut.id);
+				p.bind(5, sharedFolder.parentId);
+				p.exec();
+			} catch (SqliteException exception) {
 				detailSQLErrorMessage(exception);
 			}
 		}

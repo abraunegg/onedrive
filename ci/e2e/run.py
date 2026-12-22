@@ -107,6 +107,8 @@ from testcases.tc0090_filesystem_lookup_error_preservation import TestCase0090Fi
 from testcases.tc0091_monitor_runtime_telemetry import TestCase0091MonitorRuntimeTelemetry
 from testcases.tc0092_upload_only_immutability_option_matrix import TestCase0092UploadOnlyImmutabilityOptionMatrix
 from testcases.tc0093_local_first_timestamp_authority import TestCase0093LocalFirstTimestampAuthority
+from testcases.tc0094_monitor_status_healthcheck_validation import TestCase0094MonitorStatusHealthcheckValidation
+from testcases.tc0095_delta_link_cache_identity import TestCase0095DeltaLinkCacheIdentity
 
 
 def build_test_suite() -> list:
@@ -204,6 +206,8 @@ def build_test_suite() -> list:
         TestCase0091MonitorRuntimeTelemetry(),
         TestCase0092UploadOnlyImmutabilityOptionMatrix(),
         TestCase0093LocalFirstTimestampAuthority(),
+        TestCase0094MonitorStatusHealthcheckValidation(),
+        TestCase0095DeltaLinkCacheIdentity(),
     ]
 
 

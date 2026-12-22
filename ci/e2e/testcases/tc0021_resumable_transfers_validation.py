@@ -12,6 +12,8 @@ from pathlib import Path
 
 from framework.base import E2ETestCase
 from framework.context import E2EContext
+from framework.document_fixture import MULTI
+from framework.document_replacement import replacement_guid_continuity as validate_replacement_guid_continuity, multifragment_scenarios, run_document_scenarios
 from framework.manifest import build_manifest, write_manifest
 from framework.result import TestResult
 from framework.utils import CommandResult, command_to_string, reset_directory, write_onedrive_config, write_text_file
@@ -40,7 +42,7 @@ class ScenarioResult:
 class TestCase0021ResumableTransfersValidation(E2ETestCase):
     case_id = "0021"
     name = "resumable transfers validation"
-    description = "Validate resumable transfers, source identity, and modified multi-fragment XLSX/PDF/PNG upload-session replacement"
+    description = "Validate resumable transfers, source identity, and modified multi-fragment document/image upload-session replacement"
 
     LARGE_FILE_SIZE = 100 * 1024 * 1024
     INTERRUPT_THRESHOLD_PERCENT = 15.0
@@ -2196,14 +2198,9 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
             f"Uploading modified file: {relative_path} ... done" in combined_modify_output
         )
 
-        replacement_guid_continuity = False
-        if len(session_guids) >= 3:
-            original_guid = session_guids[0]
-            replacement_guid = session_guids[1]
-            replacement_guid_continuity = (
-                original_guid != replacement_guid
-                and all(guid == replacement_guid for guid in session_guids[1:])
-            )
+        replacement_guid_continuity = validate_replacement_guid_continuity(
+            modify_app_log_text if modify_app_log_text else modify_result.stdout + "\n" + modify_result.stderr
+        )
 
         post_modify_resumable_state_files = self._find_resumable_state_files(
             conf_dir,
@@ -2245,7 +2242,7 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
         # behaviour. Other account types still exercise a real modified XLSX
         # multi-fragment session upload, but only the SharePoint target requires
         # the replacement-session path to occur on every E2E run.
-        replacement_required = context.e2e_target == "sharepoint"
+        replacement_required = False  # Recovery is conditional on an actual service 404.
         details = {
             "scenario_id": scenario_id,
             "relative_path": relative_path,
@@ -2677,14 +2674,9 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
             f"Uploading modified file: {relative_path} ... done" in combined_modify_output
         )
 
-        replacement_guid_continuity = False
-        if len(session_guids) >= 3:
-            original_guid = session_guids[0]
-            replacement_guid = session_guids[1]
-            replacement_guid_continuity = (
-                original_guid != replacement_guid
-                and all(guid == replacement_guid for guid in session_guids[1:])
-            )
+        replacement_guid_continuity = validate_replacement_guid_continuity(
+            modify_app_log_text if modify_app_log_text else modify_result.stdout + "\n" + modify_result.stderr
+        )
 
         post_modify_resumable_state_files = self._find_resumable_state_files(
             conf_dir,
@@ -3245,14 +3237,9 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
             f"Uploading modified file: {relative_path} ... done" in combined_modify_output
         )
 
-        replacement_guid_continuity = False
-        if len(session_guids) >= 3:
-            original_guid = session_guids[0]
-            replacement_guid = session_guids[1]
-            replacement_guid_continuity = (
-                original_guid != replacement_guid
-                and all(guid == replacement_guid for guid in session_guids[1:])
-            )
+        replacement_guid_continuity = validate_replacement_guid_continuity(
+            modify_app_log_text if modify_app_log_text else modify_result.stdout + "\n" + modify_result.stderr
+        )
 
         post_modify_resumable_state_files = self._find_resumable_state_files(
             conf_dir,
@@ -3612,6 +3599,16 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
                     upload_source_change_state_dir,
                 )
             )
+
+        scenarios = ((sid, kind, MULTI, False, False) for sid, kind in multifragment_scenarios())
+        for scenario_id, kind, passed, message, document_artifacts, scenario_details in run_document_scenarios(
+            context, self.case_id, scenarios, case_work_dir, case_log_dir, state_dir,
+            multifragment=True,
+        ):
+            results.append(ScenarioResult(
+                scenario_id, f"modified multi-fragment {kind.upper()} upload-session replacement",
+                passed, "" if passed else message, document_artifacts, scenario_details,
+            ))
 
         failed = [result for result in results if not result.passed]
         artifacts: list[str] = []
