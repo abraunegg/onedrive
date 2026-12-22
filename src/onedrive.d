@@ -1865,11 +1865,10 @@ class OneDriveApi {
 
 	// https://docs.microsoft.com/en-us/onedrive/developer/rest-api/api/driveitem_delete
 	void deleteById(const(char)[] driveId, const(char)[] id, const(char)[] eTag = null) {
-		// string[string] requestHeaders;
+		string[string] requestHeaders;
 		const(char)[] url = driveByIdUrl ~ driveId ~ "/items/" ~ id;
-		//TODO: investigate why this always fail with 412 (Precondition Failed)
-		// if (eTag) requestHeaders["If-Match"] = eTag;
-		performDelete(url);
+		if (eTag) requestHeaders["If-Match"] = to!string(eTag);
+		performDelete(url, requestHeaders);
 	}
 
 	// https://learn.microsoft.com/en-us/graph/api/driveitem-permanentdelete?view=graph-rest-1.0

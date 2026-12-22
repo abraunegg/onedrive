@@ -13552,7 +13552,7 @@ class SyncEngine {
 						onlineDeleteAttempted = true;
 						if (!permanentDelete) {
 							// Perform the delete via the default OneDrive API instance
-							uploadDeletedItemOneDriveApiInstance.deleteById(actualItemToDelete.driveId, actualItemToDelete.id);
+							uploadDeletedItemOneDriveApiInstance.deleteById(actualItemToDelete.driveId, actualItemToDelete.id, actualItemToDelete.eTag);
 						} else {
 							// Perform the permanent delete via the default OneDrive API instance
 							uploadDeletedItemOneDriveApiInstance.permanentDeleteById(actualItemToDelete.driveId, actualItemToDelete.id);
@@ -13575,6 +13575,10 @@ class SyncEngine {
 							// A 404 is considered successful for local cleanup because the item is already absent online
 							onlineDeleteCompleted = true;
 						} else {
+							if (onlineDeleteAttempted && !permanentDelete && !actualItemToDelete.eTag.empty && e.httpStatusCode == 412) {
+								// The remote item no longer matches the supplied eTag. Retain its database record and do not retry without If-Match.
+								addLogEntry("ERROR: Conditional remote deletion rejected (HTTP 412 - Precondition Failed): " ~ path ~ " - the online item no longer matches the supplied eTag. Remote deletion was not performed.");
+							}
 							addLogEntry("ERROR: Failed to delete item from Microsoft OneDrive: " ~ path, ["error"]);
 							addLogEntry("ERROR: HTTP response code: " ~ to!string(e.httpStatusCode), ["error"]);
 							displayOneDriveErrorMessage(e.msg, thisFunctionName);
@@ -13630,6 +13634,7 @@ class SyncEngine {
 
 		OneDriveApi uploadDeletedItemOneDriveApiInstance;
 		Item itemToDelete = makeItem(onedriveJSONItem);
+		bool onlineDeleteAttempted = false;
 
 		//string path = buildNormalizedPath(computeItemPath(itemToDelete.driveId, itemToDelete.id));
 
@@ -13655,9 +13660,10 @@ class SyncEngine {
 				uploadDeletedItemOneDriveApiInstance = new OneDriveApi(appConfig);
 				uploadDeletedItemOneDriveApiInstance.initialise();
 
+				onlineDeleteAttempted = true;
 				if (!permanentDelete) {
 					// Perform the delete via the default OneDrive API instance
-					uploadDeletedItemOneDriveApiInstance.deleteById(itemToDelete.driveId, itemToDelete.id);
+					uploadDeletedItemOneDriveApiInstance.deleteById(itemToDelete.driveId, itemToDelete.id, itemToDelete.eTag);
 				} else {
 					// Perform the permanent delete via the default OneDrive API instance
 					uploadDeletedItemOneDriveApiInstance.permanentDeleteById(itemToDelete.driveId, itemToDelete.id);
@@ -13674,6 +13680,10 @@ class SyncEngine {
 					// item.id, item.eTag could not be found on the specified driveId
 					if (verboseLogging) {addLogEntry("OneDrive reported: The resource could not be found to be deleted.", ["verbose"]);}
 				} else {
+					if (onlineDeleteAttempted && !permanentDelete && !itemToDelete.eTag.empty && e.httpStatusCode == 412) {
+						// Do not retry the rejected conditional deletion without If-Match.
+						addLogEntry("ERROR: Conditional remote deletion rejected (HTTP 412 - Precondition Failed): " ~ ensureStartsWithDotSlash(newItemPath) ~ " - the online item no longer matches the supplied eTag. Remote deletion was not performed.");
+					}
 					addLogEntry("ERROR: Failed to delete item from Microsoft OneDrive: " ~ ensureStartsWithDotSlash(newItemPath), ["error"]);
 					addLogEntry("ERROR: HTTP response code: " ~ to!string(e.httpStatusCode), ["error"]);
 					displayOneDriveErrorMessage(e.msg, thisFunctionName);
@@ -13824,31 +13834,44 @@ class SyncEngine {
 		OneDriveApi performReverseDeletionOneDriveApiInstance;
 		performReverseDeletionOneDriveApiInstance = new OneDriveApi(appConfig);
 		performReverseDeletionOneDriveApiInstance.initialise();
+		scope(failure) { if (performReverseDeletionOneDriveApiInstance !is null) performReverseDeletionOneDriveApiInstance.releaseCurlEngine(); }
 
-		foreach_reverse (Item child; children) {
+		Item attemptedItem;
+		try {
+			foreach_reverse (Item child; children) {
+				attemptedItem = child;
+				// Log the action
+				if (debugLogging) {addLogEntry("Attempting to delete this child item id: " ~ child.id ~ " from drive: " ~ child.driveId, ["debug"]);}
+
+				if (!permanentDelete) {
+					// Perform the delete via the default OneDrive API instance
+					performReverseDeletionOneDriveApiInstance.deleteById(child.driveId, child.id, child.eTag);
+				} else {
+					// Perform the permanent delete via the default OneDrive API instance
+					performReverseDeletionOneDriveApiInstance.permanentDeleteById(child.driveId, child.id, child.eTag);
+				}
+
+				// delete the child reference in the local database
+				itemDB.deleteById(child.driveId, child.id);
+			}
+			attemptedItem = itemToDelete;
 			// Log the action
-			if (debugLogging) {addLogEntry("Attempting to delete this child item id: " ~ child.id ~ " from drive: " ~ child.driveId, ["debug"]);}
+			if (debugLogging) {addLogEntry("Attempting to delete this parent item id: " ~ itemToDelete.id ~ " from drive: " ~ itemToDelete.driveId, ["debug"]);}
 
 			if (!permanentDelete) {
 				// Perform the delete via the default OneDrive API instance
-				performReverseDeletionOneDriveApiInstance.deleteById(child.driveId, child.id, child.eTag);
+				performReverseDeletionOneDriveApiInstance.deleteById(itemToDelete.driveId, itemToDelete.id, itemToDelete.eTag);
 			} else {
 				// Perform the permanent delete via the default OneDrive API instance
-				performReverseDeletionOneDriveApiInstance.permanentDeleteById(child.driveId, child.id, child.eTag);
+				performReverseDeletionOneDriveApiInstance.permanentDeleteById(itemToDelete.driveId, itemToDelete.id, itemToDelete.eTag);
 			}
-
-			// delete the child reference in the local database
-			itemDB.deleteById(child.driveId, child.id);
-		}
-		// Log the action
-		if (debugLogging) {addLogEntry("Attempting to delete this parent item id: " ~ itemToDelete.id ~ " from drive: " ~ itemToDelete.driveId, ["debug"]);}
-
-		if (!permanentDelete) {
-			// Perform the delete via the default OneDrive API instance
-			performReverseDeletionOneDriveApiInstance.deleteById(itemToDelete.driveId, itemToDelete.id, itemToDelete.eTag);
-		} else {
-			// Perform the permanent delete via the default OneDrive API instance
-			performReverseDeletionOneDriveApiInstance.permanentDeleteById(itemToDelete.driveId, itemToDelete.id, itemToDelete.eTag);
+		} catch (OneDriveException exception) {
+			if (!permanentDelete && !attemptedItem.eTag.empty && exception.httpStatusCode == 412) {
+				addLogEntry("ERROR: Conditional remote deletion rejected (HTTP 412 - Precondition Failed): " ~ attemptedItem.id ~ " from drive: " ~ attemptedItem.driveId ~ " - reverse deletion aborted because the online item no longer matches the supplied eTag.");
+				// Preserve the Graph error details, and stop before deleting any remaining items.
+				displayOneDriveErrorMessage(exception.msg, thisFunctionName);
+			}
+			throw exception;
 		}
 
 		// OneDrive API Instance Cleanup - Shutdown API, free curl object and memory
@@ -15508,7 +15531,7 @@ class SyncEngine {
 			try {
 				if (!permanentDelete) {
 					// Perform the delete via the default OneDrive API instance
-					deleteByPathNoSyncAPIInstance.deleteById(deletionItem.driveId, deletionItem.id);
+					deleteByPathNoSyncAPIInstance.deleteById(deletionItem.driveId, deletionItem.id, deletionItem.eTag);
 				} else {
 					// Perform the permanent delete via the default OneDrive API instance
 					deleteByPathNoSyncAPIInstance.permanentDeleteById(deletionItem.driveId, deletionItem.id);
@@ -15516,6 +15539,10 @@ class SyncEngine {
 				// If we get here without error, directory was deleted
 				addLogEntry("The requested directory to delete online has been deleted");
 			} catch (OneDriveException exception) {
+				if (!permanentDelete && !deletionItem.eTag.empty && exception.httpStatusCode == 412) {
+					// Do not retry the rejected conditional deletion without If-Match.
+					addLogEntry("ERROR: Conditional remote deletion rejected (HTTP 412 - Precondition Failed): " ~ path ~ " - the online item no longer matches the supplied eTag. Remote deletion was not performed.");
+				}
 				// Display what the error is
 				displayOneDriveErrorMessage(exception.msg, thisFunctionName);
 			}
