@@ -13414,6 +13414,14 @@ class SyncEngine {
 
 		OneDriveApi uploadDeletedItemOneDriveApiInstance;
 
+		// Issue #4030: temporary CI-only diagnostic. Preserve Graph tags exactly as returned.
+		string readDeleteDiagnosticTag(const ref JSONValue item, string tagName) {
+			if (item.type == JSONType.object && ((tagName in item) != null) && item[tagName].type == JSONType.string) {
+				return item[tagName].str;
+			}
+			return "";
+		}
+
 		// .nosync means local changes beneath this boundary must never be translated
 		// into remote deletions. This action-time check also protects against a marker
 		// being created after database consistency queued the delete.
@@ -13542,6 +13550,11 @@ class SyncEngine {
 					// Track if the remote delete operation completed successfully before removing the item from the local database
 					bool onlineDeleteCompleted = false;
 					bool onlineDeleteAttempted = false;
+					bool onlineLookupAttempted = false;
+					string deleteTag = actualItemToDelete.eTag;
+					string freshETag;
+					string freshCTag;
+					string selectedTagKind = "cached eTag";
 
 					// Try the online deletion using the 'actualItemToDelete' values
 					try {
@@ -13549,18 +13562,50 @@ class SyncEngine {
 						uploadDeletedItemOneDriveApiInstance = new OneDriveApi(appConfig);
 						uploadDeletedItemOneDriveApiInstance.initialise();
 
-						onlineDeleteAttempted = true;
 						if (!permanentDelete) {
-							// Perform the delete via the default OneDrive API instance
-							uploadDeletedItemOneDriveApiInstance.deleteById(actualItemToDelete.driveId, actualItemToDelete.id, actualItemToDelete.eTag);
+							// Issue #4030: CI investigation only. Fetch the actual DELETE target immediately
+							// before deleting it, including the shortcut itself rather than its owner-side item.
+							// Refreshing the tag deliberately bypasses detection of changes since the cached state.
+							// Do not use this diagnostic build with production data.
+							import std.process : environment;
+							string diagnosticMode = environment.get("ONEDRIVE_ISSUE4030_DELETE_TAG", "etag");
+							bool validDeleteTarget = true;
+							if (diagnosticMode != "cached") {
+								onlineLookupAttempted = true;
+								JSONValue currentOnlineItem = uploadDeletedItemOneDriveApiInstance.getPathDetailsById(actualItemToDelete.driveId, actualItemToDelete.id);
+								freshETag = readDeleteDiagnosticTag(currentOnlineItem, "eTag");
+								freshCTag = readDeleteDiagnosticTag(currentOnlineItem, "cTag");
+								deleteTag = freshETag;
+								selectedTagKind = "fresh eTag";
+								// A separate experiment can select cTag for files that actually expose one.
+								if (diagnosticMode == "ctag" && actualItemToDelete.type == ItemType.file && !freshCTag.empty) {
+									deleteTag = freshCTag;
+									selectedTagKind = "fresh cTag";
+								}
+								validDeleteTarget = hasId(currentOnlineItem) && currentOnlineItem["id"].str == actualItemToDelete.id &&
+									!isItemDeleted(currentOnlineItem) && !strip(deleteTag).empty && strip(deleteTag) != "*";
+								if (validDeleteTarget) {
+									if (debugLogging) {addLogEntry("ISSUE4030_DIAGNOSTIC PRE_DELETE metadata: " ~ sanitiseJSONItem(currentOnlineItem), ["debug"]);}
+								} else {
+									addLogEntry("ERROR: ISSUE4030_DIAGNOSTIC GET did not return a valid target and conditional tag; no DELETE sent: " ~ path);
+								}
+								addLogEntry("ISSUE4030_DIAGNOSTIC PRE_DELETE: path=" ~ path ~ " driveId=" ~ actualItemToDelete.driveId ~ " itemId=" ~ actualItemToDelete.id ~
+									" cached_eTag=[" ~ actualItemToDelete.eTag ~ "] cached_cTag=[" ~ actualItemToDelete.cTag ~ "] GET_eTag=[" ~ freshETag ~
+									"] GET_cTag=[" ~ freshCTag ~ "] selected=" ~ selectedTagKind ~ " If-Match=[" ~ deleteTag ~ "]");
+							}
+							if (validDeleteTarget) {
+								onlineDeleteAttempted = true;
+								uploadDeletedItemOneDriveApiInstance.deleteById(actualItemToDelete.driveId, actualItemToDelete.id, deleteTag);
+							}
 						} else {
 							// Perform the permanent delete via the default OneDrive API instance
+							onlineDeleteAttempted = true;
 							uploadDeletedItemOneDriveApiInstance.permanentDeleteById(actualItemToDelete.driveId, actualItemToDelete.id);
 						}
 
 						// The API wrapper may return without exception on a forced transfer abort.
 						// Retain the association if completion is uncertain.
-						onlineDeleteCompleted = !(exitHandlerTriggered && appConfig.getValueBool("force_xfer_abort"));
+						onlineDeleteCompleted = onlineDeleteAttempted && !(exitHandlerTriggered && appConfig.getValueBool("force_xfer_abort"));
 						if (onlineDeleteCompleted) {
 							addLogEntry("Successfully deleted item from Microsoft OneDrive: " ~ path, fileTransferNotifications());
 						}
@@ -13569,15 +13614,34 @@ class SyncEngine {
 						uploadDeletedItemOneDriveApiInstance.releaseCurlEngine();
 						uploadDeletedItemOneDriveApiInstance = null;
 					} catch (OneDriveException e) {
-						if (onlineDeleteAttempted && e.httpStatusCode == 404) {
+						if ((onlineDeleteAttempted || onlineLookupAttempted) && e.httpStatusCode == 404) {
+							if (!onlineDeleteAttempted) {
+								addLogEntry("ISSUE4030_DIAGNOSTIC PRE_DELETE GET returned HTTP 404; no DELETE sent: " ~ path);
+							}
 							// item.id, item.eTag could not be found on the specified driveId
 							if (verboseLogging) {addLogEntry("OneDrive reported: The resource could not be found to be deleted.", ["verbose"]);}
 							// A 404 is considered successful for local cleanup because the item is already absent online
 							onlineDeleteCompleted = true;
 						} else {
-							if (onlineDeleteAttempted && !permanentDelete && !actualItemToDelete.eTag.empty && e.httpStatusCode == 412) {
-								// The remote item no longer matches the supplied eTag. Retain its database record and do not retry without If-Match.
-								addLogEntry("ERROR: Conditional remote deletion rejected (HTTP 412 - Precondition Failed): " ~ path ~ " - the online item no longer matches the supplied eTag. Remote deletion was not performed.");
+							if (onlineDeleteAttempted && !permanentDelete && !deleteTag.empty && e.httpStatusCode == 412) {
+								// Retain the database record, preserve the original Graph error, and do not retry the DELETE.
+								addLogEntry("ERROR: Conditional remote deletion rejected (HTTP 412 - Precondition Failed): " ~ path ~ " - Graph rejected the supplied " ~ selectedTagKind ~ ". Remote deletion was not performed.");
+								if (onlineLookupAttempted) {
+									// Issue #4030: a read-only follow-up distinguishes a changed tag from a rejected current tag.
+									try {
+										JSONValue rejectedOnlineItem = uploadDeletedItemOneDriveApiInstance.getPathDetailsById(actualItemToDelete.driveId, actualItemToDelete.id);
+										string postETag = readDeleteDiagnosticTag(rejectedOnlineItem, "eTag");
+										string postCTag = readDeleteDiagnosticTag(rejectedOnlineItem, "cTag");
+										addLogEntry("ISSUE4030_DIAGNOSTIC POST_412: path=" ~ path ~ " driveId=" ~ actualItemToDelete.driveId ~ " itemId=" ~ actualItemToDelete.id ~
+											" If-Match=[" ~ deleteTag ~ "] PRE_eTag=[" ~ freshETag ~ "] PRE_cTag=[" ~ freshCTag ~ "] POST_eTag=[" ~ postETag ~ "] POST_cTag=[" ~ postCTag ~ "]" ~
+											" same_item=" ~ to!string(hasId(rejectedOnlineItem) && rejectedOnlineItem["id"].str == actualItemToDelete.id && !isItemDeleted(rejectedOnlineItem)));
+										if (debugLogging) {addLogEntry("ISSUE4030_DIAGNOSTIC POST_412 metadata: " ~ sanitiseJSONItem(rejectedOnlineItem), ["debug"]);}
+									} catch (OneDriveException lookupError) {
+										addLogEntry("ISSUE4030_DIAGNOSTIC POST_412 GET failed: " ~ path ~ " HTTP=" ~ to!string(lookupError.httpStatusCode));
+									} catch (Exception lookupError) {
+										addLogEntry("ISSUE4030_DIAGNOSTIC POST_412 GET failed: " ~ path ~ " - " ~ lookupError.msg);
+									}
+								}
 							}
 							addLogEntry("ERROR: Failed to delete item from Microsoft OneDrive: " ~ path, ["error"]);
 							addLogEntry("ERROR: HTTP response code: " ~ to!string(e.httpStatusCode), ["error"]);
