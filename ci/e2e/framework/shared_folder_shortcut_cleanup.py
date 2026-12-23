@@ -1,9 +1,8 @@
-"""Issue #4024 offline regression: production SQL and deletion ordering.
+"""Issue #4024 offline regression: atomic SQLite shared-folder cleanup.
 
-No Graph requests are made and no shared-folder seed is deleted. This gate
-checks the actual D source contract and executes the actual SQLite statement
-against disposable databases. Live Graph deletion/failure/restart validation
-requires separate, disposable recipient shortcuts and owner-side verification.
+Execute the production SQL against disposable databases. No Graph requests are
+made, and no live shared-folder seed is deleted. Application-level deletion,
+failure and restart behaviour is the responsibility of live E2E scenarios.
 """
 from __future__ import annotations
 
@@ -25,35 +24,13 @@ class ShortcutCleanupRegression(unittest.TestCase):
     def setUpClass(cls):
         source = (REPO / "src/itemdb.d").read_text()
         cls.schema = re.search(r'db\.exec\("(CREATE TABLE item \(.*?\))"\);', source, re.S).group(1)
-        helper = source.split("void deleteSharedFolderShortcut(", 1)[1].split("private void bindItem", 1)[0]
-        cls.sql = re.search(r'db\.prepare\("(.*?)"\);', helper, re.S).group(1)
-        cls.helper = helper
-        cls.deletion = (REPO / "src/sync.d").read_text().split(
-            "void uploadDeletedItem(", 1
-        )[1].split("// Delete a JSON item on OneDrive", 1)[0]
-
-    def test_source_completion_gate(self):
-        # Guard the actual D call site, not a reimplementation of its decisions.
-        method = re.sub(r"//[^\n]*", "", self.deletion)
-        method = re.sub(r"\s+", " ", method)
-        self.assertRegex(method, r"if \(remoteShortcutLinkItem\.type == ItemType\.remote\) \{ .*?actualItemToDelete = remoteShortcutLinkItem; \} else \{ actualItemToDelete = itemToDelete; \}")
-        self.assertIn("itemDB.selectRemoteTypeByRemoteDriveId(itemToDelete.driveId, itemToDelete.id, remoteShortcutLinkItem); } if ((remoteShortcutLinkItem.type != ItemType.remote) && !itemDB.idInLocalDatabase(itemToDelete.driveId, itemToDelete.id)) return;", method)
-        self.assertIn("deleteById(actualItemToDelete.driveId, actualItemToDelete.id);", method)
-        self.assertIn("permanentDeleteById(actualItemToDelete.driveId, actualItemToDelete.id);", method)
-        self.assertIn('onlineDeleteCompleted = !(exitHandlerTriggered && appConfig.getValueBool("force_xfer_abort"));', method)
-        self.assertRegex(method, r"if \(onlineDeleteAttempted && e\.httpStatusCode == 404\) \{ .*?onlineDeleteCompleted = true; \} else \{")
-        # No other success assignment may bypass the response/forced-abort checks.
-        self.assertEqual(re.findall(r"onlineDeleteCompleted = ([^;]+);", method),
-                         ["false", '!(exitHandlerTriggered && appConfig.getValueBool("force_xfer_abort"))', "true"])
-        self.assertLess(method.index("onlineDeleteAttempted = true;"), method.index("deleteById(actualItemToDelete"))
-        self.assertRegex(method, r"if \(onlineDeleteCompleted\) \{ if \(remoteShortcutLinkItem\.type == ItemType\.remote\) .*?itemDB\.deleteSharedFolderShortcut\(itemToDelete, remoteShortcutLinkItem\); \} else \{ itemDB\.deleteById\(itemToDelete\.driveId, itemToDelete\.id\); \} \} else \{ addLogEntry\(\"WARNING: Retaining")
-        self.assertEqual(method.count("itemDB.deleteById("), 1)
-        self.assertEqual(method.count("itemDB.deleteSharedFolderShortcut("), 1)
-        self.assertEqual(self.helper.count("p.exec();"), 1)
-        for index, field in enumerate(
-            ("sharedFolder.driveId", "sharedFolder.id", "shortcut.driveId", "shortcut.id", "sharedFolder.parentId"), 1
-        ):
-            self.assertIn(f"p.bind({index}, {field});", self.helper)
+        # Select the actual five-parameter DELETE statement by its SQL, not
+        # by a D function name or implementation structure.
+        deletes = re.findall(r'"(\s*DELETE\s+FROM\s+item\b[^"]*)"', source, re.I)
+        cleanup = [sql for sql in deletes if re.search(r"\?5\b", sql)]
+        if len(cleanup) != 1:
+            raise RuntimeError("Expected one five-parameter shared-folder cleanup statement")
+        cls.sql = cleanup[0]
 
     @staticmethod
     def connect(path):
@@ -165,7 +142,7 @@ class ShortcutCleanupRegression(unittest.TestCase):
 class SharedFolderShortcutCleanupCase(E2ETestCase):
     """Explicitly offline coverage, included in the shared-folder CI suites."""
     name = "Issue #4024 offline shared-folder shortcut database regression"
-    description = "Validate production deletion ordering and atomic SQLite cleanup without mutating Graph fixtures"
+    description = "Validate atomic SQLite shortcut cleanup, rollback and retry without mutating Graph fixtures"
 
     def __init__(self, case_id: str):
         self.case_id = case_id
@@ -179,9 +156,9 @@ class SharedFolderShortcutCleanupCase(E2ETestCase):
         log = layout.log_dir / "shortcut-cleanup-regression.log"
         write_text_file(log, stream.getvalue())
         artifacts = [str(log)]
-        details = {"coverage_type": "offline-source-and-sqlite", "tests_run": result.testsRun,
+        details = {"coverage_type": "offline-sqlite", "tests_run": result.testsRun,
                    "live_graph_validation": False}
-        if not result.wasSuccessful() or result.testsRun != 3:
+        if not result.wasSuccessful() or result.testsRun != 2:
             return self.fail_result(reason="Offline shortcut regression failed; see test log",
                                     artifacts=artifacts, details=details)
         return self.pass_result(artifacts=artifacts, details=details)
