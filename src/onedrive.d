@@ -1867,7 +1867,13 @@ class OneDriveApi {
 	void deleteById(const(char)[] driveId, const(char)[] id, const(char)[] eTag = null) {
 		// string[string] requestHeaders;
 		const(char)[] url = driveByIdUrl ~ driveId ~ "/items/" ~ id;
-		//TODO: investigate why this always fail with 412 (Precondition Failed)
+		// Issue #4030 / PR #4031: Conditional DELETE using If-Match was investigated and is intentionally disabled.
+		// Cached eTags caused legitimate deletions to fail with HTTP 412 across all tested account types.
+		// Even an immediately retrieved eTag was rejected; the subsequent GET returned a different eTag.
+		// Blindly refreshing the eTag bypasses protection against remotely modified, renamed or moved items.
+		// A cTag cannot reliably detect renames or moves and may be unavailable for directories.
+		// Retain identity-based deletion. Do not enable If-Match or retry a rejected conditional DELETE without it.
+		// See https://github.com/abraunegg/onedrive/issues/4030 for the full investigation and E2E evidence.
 		// if (eTag) requestHeaders["If-Match"] = eTag;
 		performDelete(url);
 	}
@@ -1876,7 +1882,10 @@ class OneDriveApi {
 	void permanentDeleteById(const(char)[] driveId, const(char)[] id, const(char)[] eTag = null) {
 		// string[string] requestHeaders;
 		const(char)[] url = driveByIdUrl ~ driveId ~ "/items/" ~ id ~ "/permanentDelete";
-		//TODO: investigate why this always fail with 412 (Precondition Failed)
+		// Conditional permanent deletion remains disabled due to historically observed HTTP 412 responses.
+		// Issue #4030 / PR #4031 investigated ordinary DELETE requests, not conditional permanentDelete POST requests.
+		// Do not enable If-Match here based on that investigation.
+		// See https://github.com/abraunegg/onedrive/issues/4030 for the related conditional deletion findings.
 		// if (eTag) requestHeaders["If-Match"] = eTag;
 		// as per documentation, a permanentDelete needs to be a HTTP POST
 		performPermanentDelete(url);
