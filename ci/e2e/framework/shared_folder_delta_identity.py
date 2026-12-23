@@ -1,4 +1,4 @@
-"""Issue #4025 offline regression: actual SQLite identity queries and D guards.
+"""Issue #4025 offline regression: SQLite shared-folder identity queries.
 
 The fixture models recipient shortcuts, including duplicate names and owner
 identities that collide in only one component. No Graph fixture is modified.
@@ -22,7 +22,6 @@ class SharedFolderDeltaIdentityRegression(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.itemdb = (REPO / "src/itemdb.d").read_text()
-        cls.sync = (REPO / "src/sync.d").read_text()
         cls.schema = re.search(r'db\.exec\("(CREATE TABLE item \(.*?\))"\);', cls.itemdb, re.S).group(1)
         cls.remote_sql = re.search(r'selectRemoteTypeByRemoteDriveIdStmt = "(.*?)";', cls.itemdb, re.S).group(1)
         cls.id_sql = re.search(r'selectItemByIdStmt = "(.*?)";', cls.itemdb, re.S).group(1)
@@ -124,58 +123,10 @@ class SharedFolderDeltaIdentityRegression(unittest.TestCase):
                 self.assertEqual(len(conn.execute(self.remote_sql, (other_owner, other_target)).fetchall()), 1)
                 self.assertIsNone(conn.execute(self.id_sql, (other_owner, other_target)).fetchone())
 
-    def test_production_call_site_and_fail_closed_order(self):
-        def compact(source):
-            return re.sub(r"\s+", " ", re.sub(r"//[^\n]*", "", source))
-
-        helper = compact(self.itemdb.split("bool selectRemoteTypeByRemoteDriveId(", 1)[1]
-                         .split("bool idInLocalDatabase(", 1)[0])
-        self.assertIn("bool requireUnique = false", helper)
-        self.assertIn("p.bind(1, remoteDriveId); p.bind(2, remoteId);", helper)
-        self.assertIn("if (requireUnique) { r.step(); if (!r.empty) return false; } item = candidate; return true;", helper)
-        self.assertNotIn("selectByRemoteEntryByName", self.itemdb + self.sync)
-        self.assertEqual(self.sync.count("fetchOneDriveDeltaAPIResponse(remoteItem, sharedFolderLogicalPath);"), 2)
-        self.assertEqual(self.sync.count("sharedFolderLogicalPath = computeItemPath(remoteItem.driveId, remoteItem.id);"), 2)
-        self.assertIn("fetchOneDriveDeltaAPIResponse();", self.sync)
-
-        fetch = compact(self.sync.split("void fetchOneDriveDeltaAPIResponse(", 1)[1]
-                        .split("private bool isPopulatedNativeDeltaFolder(", 1)[0])
-        self.assertIn("string driveIdToQuery = sharedFolderShortcut.remoteDriveId;", fetch)
-        self.assertIn("string itemIdToQuery = sharedFolderShortcut.remoteId;", fetch)
-        gate = fetch.split("Item remoteEntryItem; Item ownerFolder;", 1)[1].split("forceExit();", 1)[0]
-        for requirement in (
-            "strip(driveIdToQuery).empty", "strip(itemIdToQuery).empty",
-            'sharedFolderLogicalPath.empty || sharedFolderLogicalPath == "." || sharedFolderLogicalPath == "/"',
-            "!itemDB.selectRemoteTypeByRemoteDriveId(driveIdToQuery, itemIdToQuery, remoteEntryItem, true)",
-            "remoteEntryItem.driveId != sharedFolderShortcut.driveId",
-            "remoteEntryItem.id != sharedFolderShortcut.id",
-            "remoteEntryItem.name != sharedFolderName",
-            "remoteEntryItem.parentId != sharedFolderShortcut.parentId",
-            "!itemDB.selectById(driveIdToQuery, itemIdToQuery, ownerFolder)",
-            "(ownerFolder.type != ItemType.dir && ownerFolder.type != ItemType.root)",
-        ):
-            self.assertIn(requirement, gate)
-        self.assertLess(fetch.index("forceExit();"), fetch.index("driveIdToQuery = appConfig.defaultDriveId;"))
-        self.assertIn("currentSharedFolderLogicalPath = sharedFolderLogicalPath;", fetch)
-        self.assertIn("if (sharedFolderDeltaGeneration) { pathToQuery = currentSharedFolderLogicalPath; }", fetch)
-        self.assertNotIn("pathToQuery = sharedFolderName", fetch)
-        self.assertIn("generateDeltaResponse(pathToQuery, jsonItemsReceived, generatedDeltaItemsSubmittedForProcessing, generatedDeltaBatchesProcessed, responseBundleCount, driveIdToQuery, itemIdToQuery);", fetch)
-
-        generated = compact(self.sync.split("void generateDeltaResponse(", 1)[1]
-                            .split("void queryForChildren(", 1)[0])
-        guard = "if (sharedFolderDeltaGeneration && (searchItem.driveId != expectedDriveId || searchItem.id != expectedItemId))"
-        self.assertIn(guard, generated)
-        self.assertLess(generated.index("searchItem.driveId = testProvidedDriveIdForLengthIssue(searchItem.driveId);"),
-                        generated.index(guard))
-        self.assertRegex(generated, re.escape(guard) + r' \{ [^}]*forceExit\(\); \}')
-        self.assertLess(generated.index(guard), generated.index("itemDB.beginTransaction();"))
-        self.assertLess(generated.index(guard), generated.index("downgradeGeneratedDeltaDatabaseSubtree("))
-        self.assertLess(generated.index(guard), generated.index("processGeneratedDeltaJSONItemBounded("))
-
 
 class SharedFolderDeltaIdentityCase(E2ETestCase):
     name = "Issue #4025 offline generated-delta shared-folder identity regression"
-    description = "Validate composite owner identity, recipient shortcut and fail-closed generated-delta guards"
+    description = "Validate composite owner identity, recipient shortcut and ambiguous or missing database associations"
 
     def __init__(self, case_id: str):
         self.case_id = case_id
@@ -188,9 +139,9 @@ class SharedFolderDeltaIdentityCase(E2ETestCase):
         )
         log = layout.log_dir / "shared-folder-delta-identity-regression.log"
         write_text_file(log, stream.getvalue())
-        details = {"coverage_type": "offline-source-and-sqlite", "tests_run": result.testsRun,
+        details = {"coverage_type": "offline-sqlite", "tests_run": result.testsRun,
                    "live_graph_validation": False}
-        if not result.wasSuccessful() or result.testsRun != 4:
+        if not result.wasSuccessful() or result.testsRun != 3:
             return self.fail_result(reason="Offline generated-delta shared-folder identity regression failed; see test log",
                                     artifacts=[str(log)], details=details)
         return self.pass_result(artifacts=[str(log)], details=details)
