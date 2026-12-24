@@ -13,6 +13,7 @@ import re
 import shutil
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -136,7 +137,8 @@ class SharedFolderCollisionCase(E2ETestCase):
         database_path = confdir / "items.sqlite3"
         if not database_path.is_file():
             raise CollisionFailure("Initial sync did not create items.sqlite3")
-        with sqlite3.connect(f"file:{database_path}?mode=ro", uri=True) as connection:
+        # Close the reader before the seed client reopens its database.
+        with closing(sqlite3.connect(f"file:{database_path}?mode=ro", uri=True)) as connection:
             rows = connection.execute(
                 "SELECT remoteId, remoteDriveId FROM item WHERE name = ? AND type = 'remote'",
                 (self.share_relative.name,),
@@ -155,7 +157,7 @@ class SharedFolderCollisionCase(E2ETestCase):
         return hashlib.sha256(data).hexdigest()
 
     def _identity(self, confdir: Path, filename: str) -> tuple[str, str]:
-        with sqlite3.connect(f"file:{confdir / 'items.sqlite3'}?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(f"file:{confdir / 'items.sqlite3'}?mode=ro", uri=True)) as connection:
             rows = connection.execute(
                 "SELECT driveId, id FROM item WHERE name = ? AND type = 'file'",
                 (filename,),

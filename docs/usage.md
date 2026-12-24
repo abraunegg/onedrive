@@ -1189,7 +1189,7 @@ This will synchronise files from your Microsoft OneDrive account to your `~/OneD
 > onedrive --sync --local-first
 > ```
 > 
-> When this option is enabled, the client will prioritise local data as the source of truth when comparing file differences and resolving synchronisation conflicts.
+> When this option is enabled, the client will prioritise local data as the source of truth when comparing file differences and resolving synchronisation conflicts. This changes reconciliation priority, not the applicable conflict detection or data preservation rules.
 > 
 
 ### Performing a single directory synchronisation with Microsoft OneDrive
@@ -1649,6 +1649,8 @@ Are you sure you wish to proceed with --resync? [Y/N]
 You must press `Y` or `y` to continue with `--resync` action. Any other entry will exit the application.
 
 #### Understanding the --resync risks and behaviour
+A `--resync` discards the previous synchronisation baseline but does not change the configured source of truth: Microsoft OneDrive remains the primary source of truth unless `--local-first` (or `local_first = "true"`) is enabled. See [the client architecture](./client-architecture.md#synchronisation-modes).
+
 A `--resync` **does not delete local-only files**. When a file exists locally but not in OneDrive, and is not excluded via a `sync_list` rule, it is treated as **new local content** and will be uploaded during the resynchronisation process.
 
 Local deletion of such files when using `--resync` only occurs when using the explicit local data destructive modes such as:
@@ -1952,6 +1954,15 @@ To disable *all* GUI notifications, add the following to your 'config' file:
 ```
 disable_notifications = "true"
 ```
+
+By default, GUI notifications are sent using the icon name `onedrive-notifications`, which is installed into the hicolor icon theme when the application is installed. Where an installation cannot make this icon name resolvable by the desktop notification service (for example, a sandboxed package), the icon name can be overridden by setting the `ONEDRIVE_NOTIFICATION_ICON` environment variable when starting the client. For example:
+```bash
+ONEDRIVE_NOTIFICATION_ICON=io.github.example.App onedrive --monitor
+```
+If `ONEDRIVE_NOTIFICATION_ICON` is not set, or is set to an empty value, the default icon name `onedrive-notifications` is used.
+
+> [!NOTE]
+> `ONEDRIVE_NOTIFICATION_ICON` is an environment variable, not an application configuration option. It is intended for packagers. The packager is responsible for ensuring that the specified icon is installed and resolvable by the desktop notification service; the application does not install or validate the icon.
 
 ### Using a local Recycle Bin
 By default, this application will process online deletions and directly delete the corresponding file or folder directly from your configured 'sync_dir'.

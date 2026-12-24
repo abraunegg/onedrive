@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 
 from framework.context import E2EContext
+from framework.document_replacement import replacement_scenarios, run_document_scenarios
 from framework.manifest import build_manifest, write_manifest
 from framework.result import TestResult
 from framework.pdf import (
@@ -62,7 +63,7 @@ class TestCase0036OverwriteReplaceExistingFileContentValidation(MonitorModeTestC
     case_id = "0036"
     name = "overwrite / replace existing Microsoft file content validation"
     description = (
-        "Validate real XLSX/PDF and PNG/JPEG image content replacement across newer and timestamp-preserving older local "
+        "Validate real TXT/HTML/HTM/ASPX/DOCX/XLSX/PDF and PNG/JPEG content replacement across newer and timestamp-preserving older local "
         "mtime cases, including simple and session uploads, while retaining the safeBackup "
         "conflict path when the online item has genuinely changed"
     )
@@ -1341,13 +1342,24 @@ class TestCase0036OverwriteReplaceExistingFileContentValidation(MonitorModeTestC
             if not passed:
                 failed_scenarios.append(scenario["scenario_id"])
 
-        details["executed_scenario_ids"] = [scenario["scenario_id"] for scenario in scenarios]
+        executed = [scenario["scenario_id"] for scenario in scenarios]
+        for scenario_id, kind, passed, message, document_artifacts, scenario_details in run_document_scenarios(
+            context, self.case_id, replacement_scenarios(), case_work_dir, case_log_dir, state_dir,
+        ):
+            artifacts.extend(document_artifacts)
+            executed.append(scenario_id)
+            details[scenario_id] = scenario_details
+            details[f"{scenario_id}_passed"] = passed
+            details[f"{scenario_id}_message"] = message
+            if not passed:
+                failed_scenarios.append(scenario_id)
+        artifacts = list(dict.fromkeys(artifacts))
+        details["executed_scenario_ids"] = executed
         details["failed_scenario_ids"] = list(failed_scenarios)
 
         summary_file = state_dir / "scenario-summary.txt"
         summary_lines: list[str] = []
-        for scenario in scenarios:
-            scenario_id = scenario["scenario_id"]
+        for scenario_id in executed:
             summary_lines.append(
                 f"{scenario_id}: passed={details.get(f'{scenario_id}_passed')} "
                 f"message={details.get(f'{scenario_id}_message')!r}"
@@ -1363,7 +1375,7 @@ class TestCase0036OverwriteReplaceExistingFileContentValidation(MonitorModeTestC
             return self.fail_result(
                 self.case_id,
                 self.name,
-                f"{len(failed_scenarios)} of {len(scenarios)} overwrite/replacement scenarios failed: {', '.join(failed_scenarios)}",
+                f"{len(failed_scenarios)} of {len(executed)} overwrite/replacement scenarios failed: {', '.join(failed_scenarios)}",
                 artifacts,
                 details,
             )

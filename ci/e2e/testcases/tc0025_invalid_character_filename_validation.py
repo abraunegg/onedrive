@@ -146,6 +146,8 @@ class TestCase0025InvalidCharacterFilenameValidation(E2ETestCase):
             "--download-only",
             "--resync",
             "--resync-auth",
+            "--single-directory",
+            root_name,
             "--confdir",
             str(verify_conf),
         ]

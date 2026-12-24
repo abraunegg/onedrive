@@ -48,7 +48,7 @@ class TestCase0009UploadOnlyNoRemoteDelete(E2ETestCase):
         write_text_file(diff_file, "\n".join(local_differences) + ("\n" if local_differences else ""))
         immutability_artifacts = [str(before_file), str(after_file), str(diff_file)]
         write_text_file(upload_stdout, upload_result.stdout); write_text_file(upload_stderr, upload_result.stderr)
-        verify_command = [context.onedrive_bin, "--display-running-config", "--sync", "--verbose", "--download-only", "--resync", "--resync-auth", "--syncdir", str(verify_root), "--confdir", str(verify_conf)]
+        verify_command = [context.onedrive_bin, "--display-running-config", "--sync", "--verbose", "--download-only", "--resync", "--resync-auth", "--single-directory", root_name, "--syncdir", str(verify_root), "--confdir", str(verify_conf)]
         if local_differences:
             return self.fail_result(
                 self.case_id, self.name,

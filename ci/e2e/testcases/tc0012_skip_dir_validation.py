@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from framework.base import E2ETestCase
 from framework.context import E2EContext
 from framework.manifest import build_manifest, write_manifest
 from framework.result import TestResult
-from framework.utils import command_to_string, reset_directory, run_command, write_onedrive_config, write_text_file
+from framework.utils import CommandResult, command_to_string, reset_directory, run_command, write_onedrive_config, write_text_file
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,16 @@ class ScenarioResult:
     failure_messages: list[str]
     artifacts: list[str]
     details: dict[str, object]
+
+
+@dataclass
+class OrdinaryExecution:
+    scenario: SkipDirScenario
+    phase1_command: list[str]
+    phase2_command: list[str]
+    result_root: Path
+    log_dir: Path
+    state_dir: Path
 
 
 class TestCase0012SkipDirValidation(E2ETestCase):
@@ -71,6 +82,18 @@ class TestCase0012SkipDirValidation(E2ETestCase):
             )
 
         write_onedrive_config(config_path, "\n".join(lines) + "\n")
+
+    @staticmethod
+    def _write_unfiltered_config(config_path: Path, *, label: str) -> None:
+        # An omitted skip_file inherits the client's default *.tmp / *.swp
+        # exclusions. Use a literal non-fixture sentinel so the helper really
+        # observes/seeds those files instead of allowing a false negative.
+        write_onedrive_config(
+            config_path,
+            f"# {label}\n"
+            'bypass_data_preservation = "true"\n'
+            'skip_file = "ZZ_E2E_HELPER_NO_MATCH"\n',
+        )
 
     @staticmethod
     def _write_metadata(path: Path, details: dict[str, object]) -> None:
@@ -975,6 +998,18 @@ class TestCase0012SkipDirValidation(E2ETestCase):
                 scenario_log_dir=scenario_log_dir,
                 scenario_state_dir=scenario_state_dir,
             )
+        execution = self._prepare_ordinary(
+            context, scenario, scenario_work_dir=scenario_work_dir,
+            scenario_log_dir=scenario_log_dir, scenario_state_dir=scenario_state_dir,
+        )
+        phase1_result = self._execute_phase(context, execution, 1)
+        phase2_result = self._execute_phase(context, execution, 2)
+        return self._complete_ordinary(execution, phase1_result, phase2_result)
+
+    def _prepare_ordinary(
+        self, context: E2EContext, scenario: SkipDirScenario, *,
+        scenario_work_dir: Path, scenario_log_dir: Path, scenario_state_dir: Path,
+    ) -> OrdinaryExecution:
         reset_directory(scenario_work_dir)
         reset_directory(scenario_log_dir)
         reset_directory(scenario_state_dir)
@@ -1014,30 +1049,13 @@ class TestCase0012SkipDirValidation(E2ETestCase):
         )
 
         context.bootstrap_config_dir(other_conf)
-        self._write_config(
-            other_conf / "config",
-            label=f"{scenario.scenario_id} unfiltered",
+        self._write_unfiltered_config(
+            other_conf / "config", label=f"{scenario.scenario_id} unfiltered",
         )
         if scenario.mode == "sync_list_valid":
             # TC0002 policy: the subject must use sync_list as its ONLY scope.
             # Never combine its sync_list with --single-directory.
             write_text_file(subject_conf / "sync_list", "\n".join(scenario.sync_list_rules) + "\n")
-
-        phase1_stdout = scenario_log_dir / "phase1_source_stdout.log"
-        phase1_stderr = scenario_log_dir / "phase1_source_stderr.log"
-        phase2_stdout = scenario_log_dir / "phase2_result_stdout.log"
-        phase2_stderr = scenario_log_dir / "phase2_result_stderr.log"
-        result_manifest_file = scenario_state_dir / "result_manifest.txt"
-        metadata_file = scenario_state_dir / "metadata.txt"
-
-        artifacts = [
-            str(phase1_stdout),
-            str(phase1_stderr),
-            str(phase2_stdout),
-            str(phase2_stderr),
-            str(result_manifest_file),
-            str(metadata_file),
-        ]
 
         # Phase 1 always seeds the remote side from the scenario's source
         # client. For local-to-remote scenarios this is the filtered subject
@@ -1060,17 +1078,6 @@ class TestCase0012SkipDirValidation(E2ETestCase):
             None if scenario.mode == "sync_list_valid" and scenario.direction == self.LOCAL_TO_REMOTE
             else scenario.single_directory,
         )
-
-        context.log(
-            f"Executing Test Case {self.case_id} {scenario.scenario_id} "
-            f"phase 1: {command_to_string(phase1_command)}"
-        )
-        phase1_result = run_command(
-            phase1_command,
-            cwd=context.repo_root,
-        )
-        write_text_file(phase1_stdout, phase1_result.stdout)
-        write_text_file(phase1_stderr, phase1_result.stderr)
 
         # Phase 2 uses a fresh client to observe what phase 1 placed online.
         # For local-to-remote scenarios this is deliberately unfiltered so the
@@ -1096,19 +1103,64 @@ class TestCase0012SkipDirValidation(E2ETestCase):
             else scenario.single_directory,
         )
 
+        return OrdinaryExecution(
+            scenario, phase1_command, phase2_command, result_root,
+            scenario_log_dir, scenario_state_dir,
+        )
+
+    def _execute_phase(
+        self, context: E2EContext, execution: OrdinaryExecution, phase: int,
+    ) -> CommandResult:
+        command = execution.phase1_command if phase == 1 else execution.phase2_command
         context.log(
-            f"Executing Test Case {self.case_id} {scenario.scenario_id} "
-            f"phase 2: {command_to_string(phase2_command)}"
+            f"Executing Test Case {self.case_id} {execution.scenario.scenario_id} "
+            f"phase {phase}: {command_to_string(command)}"
         )
-        phase2_result = run_command(
-            phase2_command,
-            cwd=context.repo_root,
-        )
+        result = run_command(command, cwd=context.repo_root)
+        # Persist each subject log immediately, including if a later shared phase
+        # times out before scenario summaries can be generated.
+        stem = "phase1_source" if phase == 1 else "phase2_result"
+        write_text_file(execution.log_dir / f"{stem}_stdout.log", result.stdout)
+        write_text_file(execution.log_dir / f"{stem}_stderr.log", result.stderr)
+        return result
+
+    def _complete_ordinary(
+        self, execution: OrdinaryExecution,
+        phase1_result: CommandResult, phase2_result: CommandResult, *,
+        shared_manifest: list[str] | None = None,
+        shared_artifacts: tuple[str, ...] = (),
+        seed_failures: tuple[str, ...] = (),
+        seed_verify_returncode: int | None = None,
+    ) -> ScenarioResult:
+        scenario = execution.scenario
+        scenario_log_dir = execution.log_dir
+        scenario_state_dir = execution.state_dir
+        phase1_stdout = scenario_log_dir / "phase1_source_stdout.log"
+        phase1_stderr = scenario_log_dir / "phase1_source_stderr.log"
+        phase2_stdout = scenario_log_dir / "phase2_result_stdout.log"
+        phase2_stderr = scenario_log_dir / "phase2_result_stderr.log"
+        result_manifest_file = scenario_state_dir / "result_manifest.txt"
+        metadata_file = scenario_state_dir / "metadata.txt"
+
+        artifacts = [
+            str(phase1_stdout),
+            str(phase1_stderr),
+            str(phase2_stdout),
+            str(phase2_stderr),
+            str(result_manifest_file),
+            str(metadata_file),
+        ]
+
+        write_text_file(phase1_stdout, phase1_result.stdout)
+        write_text_file(phase1_stderr, phase1_result.stderr)
         write_text_file(phase2_stdout, phase2_result.stdout)
         write_text_file(phase2_stderr, phase2_result.stderr)
-
-        result_manifest = build_manifest(result_root)
+        result_manifest = (
+            build_manifest(execution.result_root)
+            if shared_manifest is None else shared_manifest
+        )
         write_manifest(result_manifest_file, result_manifest)
+        artifacts.extend(shared_artifacts)
 
         failures: list[str] = []
 
@@ -1152,6 +1204,12 @@ class TestCase0012SkipDirValidation(E2ETestCase):
             "result_manifest": result_manifest,
             "failure_messages": failures,
         }
+        if shared_artifacts:
+            details["shared_helper_artifacts"] = list(shared_artifacts)
+            details["phase1_command"] = phase1_result.command
+            details["phase2_command"] = phase2_result.command
+        if seed_verify_returncode is not None:
+            details["shared_seed_verify_returncode"] = seed_verify_returncode
         self._write_metadata(metadata_file, details)
 
         return ScenarioResult(
@@ -1162,6 +1220,116 @@ class TestCase0012SkipDirValidation(E2ETestCase):
             artifacts=artifacts,
             details=details,
         )
+
+    @staticmethod
+    def _cohort_root(scenario: SkipDirScenario) -> str | None:
+        root = scenario.single_directory
+        if (scenario.mode != "ordinary" or not root or not scenario.expected_present
+                or not re.fullmatch(r"[A-Za-z0-9_ -]+", root) or root != root.strip()):
+            return None
+        if not all(path.startswith(root + "/") for path in (
+            *(path for path, _ in scenario.files),
+            *scenario.expected_present, *scenario.expected_absent,
+        )):
+            return None
+        return root
+
+    def _run_shared_helper(
+        self, context: E2EContext, executions: list[OrdinaryExecution],
+        helper_dir: Path, helper_log_dir: Path, *, upload: bool,
+    ) -> tuple[CommandResult, Path, tuple[str, ...]]:
+        reset_directory(helper_dir)
+        root = helper_dir / "syncroot"
+        conf = helper_dir / "conf"
+        reset_directory(root)
+        context.bootstrap_config_dir(conf)
+        self._write_unfiltered_config(conf / "config", label="shared unfiltered helper")
+        roots = [self._cohort_root(e.scenario) for e in executions]
+        if any(item is None for item in roots) or len({item.casefold() for item in roots if item is not None}) != len(roots):
+            raise ValueError("Shared helper requires distinct literal top-level roots")
+        # sync_list is selection scope only, never a substitute for the subject's
+        # skip_file/skip_dir configuration. Do not combine with --single-directory.
+        write_text_file(conf / "sync_list", "".join(f"/{item}/\n" for item in roots))
+        if upload:
+            for execution in executions:
+                for relative_path, content in execution.scenario.files:
+                    write_text_file(root / relative_path, content)
+        command = [
+            context.onedrive_bin, "--display-running-config", "--sync", "--verbose",
+            "--upload-only" if upload else "--download-only",
+            "--resync", "--resync-auth", "--syncdir", str(root), "--confdir", str(conf),
+        ]
+        if upload:
+            command.append("--no-remote-delete")
+        context.log(
+            f"Executing Test Case {self.case_id} shared helper "
+            f"({', '.join(e.scenario.scenario_id for e in executions)}): "
+            f"{command_to_string(command)}"
+        )
+        result = run_command(command, cwd=context.repo_root)
+        stem = helper_dir.name
+        stdout = helper_log_dir / f"{stem}_stdout.log"
+        stderr = helper_log_dir / f"{stem}_stderr.log"
+        write_text_file(stdout, result.stdout)
+        write_text_file(stderr, result.stderr)
+        scope = helper_log_dir / f"{stem}_sync_list.txt"
+        write_text_file(scope, (conf / "sync_list").read_text(encoding="utf-8"))
+        return result, root, (str(stdout), str(stderr), str(scope))
+
+    def _run_ordinary_cohort(
+        self, context: E2EContext, executions: list[OrdinaryExecution],
+        case_work_dir: Path, case_log_dir: Path, *, upload_subject: bool,
+    ) -> list[ScenarioResult]:
+        shared_work = case_work_dir / "shared-helpers"
+        shared_logs = case_log_dir / "shared-helpers"
+        if upload_subject:
+            # Every filtered upload runs independently, with its original scope
+            # and config. Verify all its roots with a single fresh observer.
+            phase1 = [self._execute_phase(context, execution, 1) for execution in executions]
+            verify, verify_root, artifacts = self._run_shared_helper(
+                context, executions, shared_work / "local-to-remote-verify",
+                shared_logs, upload=False,
+            )
+            manifest = build_manifest(verify_root)
+            results = []
+            for execution, source in zip(executions, phase1):
+                root = self._cohort_root(execution.scenario)
+                scoped_manifest = [
+                    path for path in manifest
+                    if path == root or path.startswith(f"{root}/")
+                ]
+                results.append(self._complete_ordinary(
+                    execution, source, verify, shared_manifest=scoped_manifest,
+                    shared_artifacts=artifacts,
+                ))
+            return results
+
+        # Seed all remote fixtures in one unfiltered upload. Independently
+        # download every fixture, including all expected-to-be-skipped files,
+        # before trusting any subject-side absence assertion.
+        seed, _, seed_artifacts = self._run_shared_helper(
+            context, executions, shared_work / "remote-to-local-seed",
+            shared_logs, upload=True,
+        )
+        verify, verify_root, verify_artifacts = self._run_shared_helper(
+            context, executions, shared_work / "remote-to-local-seed-verify",
+            shared_logs, upload=False,
+        )
+        results = []
+        for execution in executions:
+            failures = []
+            if verify.returncode != 0:
+                failures.append(f"shared remote seed verification failed with status {verify.returncode}")
+            for relative_path, content in execution.scenario.files:
+                path = verify_root / relative_path
+                if not path.is_file() or path.read_bytes() != content.encode("utf-8"):
+                    failures.append(f"remote seed missing or content mismatch: {relative_path}")
+            subject = self._execute_phase(context, execution, 2)
+            results.append(self._complete_ordinary(
+                execution, seed, subject, shared_artifacts=seed_artifacts + verify_artifacts,
+                seed_failures=tuple(failures), seed_verify_returncode=verify.returncode,
+            ))
+        return results
 
     def _run_tracked_exclusion(
         self, context: E2EContext, scenario: SkipDirScenario, *,
@@ -1398,28 +1566,48 @@ class TestCase0012SkipDirValidation(E2ETestCase):
             )
         ]
 
-        results: list[ScenarioResult] = []
-
-        for scenario in scenarios:
-            scenario_dir_name = (
-                scenario.scenario_id.lower().replace("-", "")
+        results_by_id: dict[str, ScenarioResult] = {}
+        # Only use shared helpers for a complete primary case. Diagnostic and
+        # explicitly selected scenario runs retain the historical two-client path.
+        cohorts: dict[str, list[OrdinaryExecution]] = {}
+        roots = [self._cohort_root(scenario) for scenario in scenarios]
+        eligible_roots = [root for root in roots if root is not None]
+        allow_cohorts = (
+            context.run_label == "primary" and not context.debug_enabled
+            and self.case_id not in context.selected_scenarios
+            and len({root.casefold() for root in eligible_roots}) == len(eligible_roots)
+        )
+        for scenario, root in zip(scenarios, roots):
+            scenario_dir_name = scenario.scenario_id.lower().replace("-", "")
+            paths = dict(
+                scenario_work_dir=case_work_dir / scenario_dir_name,
+                scenario_log_dir=case_log_dir / scenario_dir_name,
+                scenario_state_dir=state_dir / scenario_dir_name,
             )
-
-            results.append(
-                self._run_scenario(
-                    context,
-                    scenario,
-                    scenario_work_dir=(
-                        case_work_dir / scenario_dir_name
-                    ),
-                    scenario_log_dir=(
-                        case_log_dir / scenario_dir_name
-                    ),
-                    scenario_state_dir=(
-                        state_dir / scenario_dir_name
-                    ),
+            if allow_cohorts and root is not None:
+                execution = self._prepare_ordinary(context, scenario, **paths)
+                cohorts.setdefault(scenario.direction, []).append(execution)
+            else:
+                results_by_id[scenario.scenario_id] = self._run_scenario(
+                    context, scenario, **paths,
                 )
-            )
+
+        for direction, executions in cohorts.items():
+            if len(executions) == 1:
+                execution = executions[0]
+                phase1 = self._execute_phase(context, execution, 1)
+                phase2 = self._execute_phase(context, execution, 2)
+                cohort_results = [self._complete_ordinary(execution, phase1, phase2)]
+            else:
+                cohort_results = self._run_ordinary_cohort(
+                    context, executions, case_work_dir, case_log_dir,
+                    upload_subject=direction == self.LOCAL_TO_REMOTE,
+                )
+            for result in cohort_results:
+                results_by_id[result.scenario_id] = result
+
+        # Preserve the catalog/report order, even though helper phases are grouped.
+        results = [results_by_id[scenario.scenario_id] for scenario in scenarios]
 
         all_artifacts: list[str] = []
         details: dict[str, object] = {
