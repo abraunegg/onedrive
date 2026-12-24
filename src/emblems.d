@@ -1,6 +1,22 @@
 // Native GIO presentation of Files On-Demand residency (Linux only).
 module emblems;
 
+import core.memory : GC;
+
+// The main client must not be suspended by an automatic collection while
+// waiting for a FUSE callback served by its own namespace thread. Only
+// suppress automatic GC around the mount access, not the emblem pass.
+// Explicit monitor-cycle collection runs normally after the pass.
+auto withOnDemandMountAccess(F)(scope F operation) {
+	GC.disable();
+	scope(exit) GC.enable();
+	static if (is(typeof(operation()) == void)) {
+		operation();
+	} else {
+		return operation();
+	}
+}
+
 version (linux) {
 	import core.stdc.errno : errno, ENODATA;
 	import core.sys.posix.dlfcn : dlopen, dlsym, RTLD_NOW;
@@ -137,23 +153,30 @@ version (linux) {
 					string directory = directories[$ - 1];
 					directories = directories[0 .. $ - 1];
 					stat_t directoryStat;
-					if (lstat(toStringz(directory), &directoryStat) != 0 ||
+					if (withOnDemandMountAccess(() => lstat(toStringz(directory), &directoryStat)) != 0 ||
 						directoryStat.st_dev != mountDevice || !S_ISDIR(directoryStat.st_mode)) {
 						incomplete = true;
 						continue;
 					}
-					foreach (entry; dirEntries(directory, SpanMode.shallow, false)) {
+					// dirEntries is lazy; both opening and advancing it may enter FUSE.
+					auto entries = withOnDemandMountAccess(() => dirEntries(directory, SpanMode.shallow, false));
+					for (; !withOnDemandMountAccess(() => entries.empty); withOnDemandMountAccess(() { entries.popFront(); })) {
+						auto entry = withOnDemandMountAccess(() => entries.front);
 						if (shouldStop()) break;
 						stat_t info;
-						if (lstat(toStringz(entry.name), &info) != 0 || info.st_dev != mountDevice) continue;
+						if (withOnDemandMountAccess(() => lstat(toStringz(entry.name), &info)) != 0 || info.st_dev != mountDevice) continue;
 						if (S_ISDIR(info.st_mode)) {
 							directories ~= entry.name;
 							continue;
 						}
 						if (!S_ISREG(info.st_mode)) continue;
 						char[32] state;
-						auto count = lgetxattr(toStringz(entry.name), residencyAttribute, state.ptr, state.length);
-						int savedErrno = errno;
+						int savedErrno;
+						auto count = withOnDemandMountAccess(() {
+							auto result = lgetxattr(toStringz(entry.name), residencyAttribute, state.ptr, state.length);
+							savedErrno = errno;
+							return result;
+						});
 						string desired;
 						if (count >= 0 && count <= cast(ssize_t) state.length) {
 							auto value = state[0 .. cast(size_t) count];
@@ -168,7 +191,7 @@ version (linux) {
 						// ENODATA is an authoritative no-badge result in the current FUSE
 						// implementation; only our names may be removed in that case.
 						++checked;
-						if (!apply(entry.name, desired, writes)) {
+						if (!withOnDemandMountAccess(() => apply(entry.name, desired, writes))) {
 							incomplete = true;
 							addLogEntry("WARNING: OneDrive residency emblems: GIO metadata unavailable; will retry on a subsequent monitor cycle.");
 							break;

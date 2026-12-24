@@ -1076,10 +1076,6 @@ int main(string[] cliArgs) {
 			// Initialise the syncEngine
 			syncEngineInstance = new SyncEngine(appConfig, itemDB, selectiveSync);
 			appConfig.syncEngineWasInitialised = syncEngineInstance.initialise();
-			if (appConfig.getValueBool("on_demand") && appConfig.getValueBool("monitor") && appConfig.accountType != "business") {
-				addLogEntry("ERROR: Experimental on-demand preview is currently limited to the default Business drive");
-				return EXIT_FAILURE;
-			}
 			
 			// Are we not doing a --sync or a --monitor operation?
 			if (syncOrMonitorMissing) { // this is 'true' if --sync or a --monitor were not used

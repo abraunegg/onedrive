@@ -7,19 +7,18 @@ module ondemand;
 // Content retrieval and remote mutations are not exposed through IPC.
 
 import fused.fuse;
-import itemdb : ItemDatabase;
+import itemdb : ItemDatabase, OnDemandListingCursor, validOnDemandNamespacePath, validOnDemandNamespaceChild;
 import log : addLogEntry, debugLogging;
 version (linux) {
 	import emblems : ResidencyEmblems;
 }
-import std.utf : validate;
-import std.json : JSONValue, parseJSON;
+import std.json : JSONValue, JSONType, parseJSON;
 import core.sys.posix.sys.socket : socketpair, AF_UNIX, SOCK_SEQPACKET, send, shutdown, SHUT_RDWR, MSG_NOSIGNAL;
 import core.sys.posix.sys.resource : getrlimit, rlimit, RLIMIT_NOFILE;
 import core.sys.posix.poll : poll, pollfd, POLLIN;
 import std.format : format;
 
-import core.stdc.errno : errno, EINTR, ECHILD, ENOENT, EACCES, EAGAIN, EIO, EINVAL, EOVERFLOW, ENODATA, ERANGE, EROFS;
+import core.stdc.errno : errno, EINTR, ECHILD, ENOENT, EACCES, EAGAIN, EIO, EINVAL, EOVERFLOW, ENAMETOOLONG, ENODATA, ERANGE, EROFS;
 import core.sys.posix.fcntl : open, O_RDONLY, O_WRONLY, O_CREAT, O_EXCL, fcntl, F_SETFD, FD_CLOEXEC, F_GETFL, F_SETFL, O_NONBLOCK;
 import core.sys.posix.signal : kill, signal, SIGINT, SIGTERM, SIGKILL;
 import core.sys.posix.sys.stat : stat, lstat, fstat, S_ISDIR, S_ISREG, S_IFREG, mkdir, chmod, stat_t, mode_t;
@@ -27,6 +26,7 @@ import core.sys.posix.sys.wait : waitpid, WNOHANG;
 import core.sys.posix.unistd : W_OK, X_OK, fork, execv, setpgid, close, pread, pwrite, unlink, rmdir, truncate, chown, readlink, symlink, _exit, getpid, getppid, getuid, getgid;
 import core.sys.posix.utime : utime, utimbuf;
 import core.sys.posix.sys.types : pid_t, uid_t, gid_t;
+import emblems : withOnDemandMountAccess;
 
 import std.conv : to;
 import std.file : dirEntries, SpanMode;
@@ -106,40 +106,7 @@ version (NamespaceLinuxGenericABI) {
 }
 
 private enum size_t NAMESPACE_MAX_PACKET = 16384;
-private enum size_t NAMESPACE_MAX_PATH = 4096;
-private enum size_t NAMESPACE_MAX_DEPTH = 128;
 private enum int NAMESPACE_TIMEOUT_MS = 250;
-
-private bool validNamespacePath(const(char)[] path) {
-	if (path.length == 0 || path.length > NAMESPACE_MAX_PATH || path[0] != '/') {
-		return false;
-	}
-	if (path == "/") {
-		return true;
-	}
-	// Do not let malformed UTF-8 reach the existing database path resolver.
-	// Use indexed bytes for component checks, avoiding implicit Unicode decoding.
-	try {
-		validate(path);
-	} catch (Exception e) {
-		return false;
-	}
-	size_t depth;
-	size_t start = 1;
-	for (size_t i = 1; i <= path.length; ++i) {
-		if (i < path.length && path[i] == '\0') {
-			return false;
-		}
-		if (i == path.length || path[i] == '/') {
-			auto part = path[start .. i];
-			if (part.length == 0 || part.length > 255 || part == "." || part == ".." || ++depth > NAMESPACE_MAX_DEPTH) {
-				return false;
-			}
-			start = i + 1;
-		}
-	}
-	return true;
-}
 
 private bool protectNamespaceEndpoint(int fd) {
 	version (NamespaceLinuxGenericABI) {
@@ -171,7 +138,8 @@ private long receiveNamespacePacket(int fd, char[] packet, pid_t expectedPid, ui
 		message.msg_iovlen = 1;
 		message.msg_control = control.ptr;
 		message.msg_controllen = control.sizeof;
-		auto received = recvmsg(fd, &message, NAMESPACE_CMSG_CLOEXEC);
+		typeof(recvmsg(fd, &message, NAMESPACE_CMSG_CLOEXEC)) received;
+		do { received = recvmsg(fd, &message, NAMESPACE_CMSG_CLOEXEC); } while (received < 0 && errno == EINTR);
 		if (received < 0) {
 			return -1;
 		}
@@ -219,11 +187,18 @@ private long receiveNamespacePacket(int fd, char[] packet, pid_t expectedPid, ui
 	}
 }
 
-// One versioned LOOKUP per packet, with one outstanding request. The exact
-// sequence prefix is checked on both sides; invalid or stale packets close
-// the channel. No generic command, SQL or mutation operation is exposed.
-private string namespaceRequestPrefix(ulong sequence, bool listChildren = false) {
-	return "FOD1 " ~ (listChildren ? "LIST_CHILDREN " : "LOOKUP ") ~ to!string(sequence) ~ "\n";
+// Each authenticated packet carries one outstanding, strictly sequenced
+// request. Continuations use only server-side state for that directory.
+private enum NamespaceOperation { lookup, listStart, listNext }
+
+private string namespaceRequestPrefix(ulong sequence, NamespaceOperation operation = NamespaceOperation.lookup) {
+	string command;
+	final switch (operation) {
+		case NamespaceOperation.lookup: command = "LOOKUP "; break;
+		case NamespaceOperation.listStart: command = "LIST_CHILDREN "; break;
+		case NamespaceOperation.listNext: command = "LIST_NEXT "; break;
+	}
+	return "FOD1 " ~ command ~ to!string(sequence) ~ "\n";
 }
 
 private string namespaceReplyPrefix(ulong sequence) {
@@ -237,6 +212,9 @@ private:
 	uid_t expectedUid;
 	gid_t expectedGid;
 	ulong sequence = 1;
+	bool pending;
+	NamespaceOperation pendingOperation;
+	string pendingPath;
 
 public:
 	this(int fd, pid_t parentPid) {
@@ -253,80 +231,87 @@ public:
 		}
 	}
 
-	// A single FUSE request loop serialises the authenticated protocol.
-	// Invalid or missing responses are never evidence that a file is absent.
-	JSONValue query(const(char)[] path, bool listChildren = false) {
-		if (!validNamespacePath(path)) {
-			return parseJSON(`{"status":"invalid_request"}`);
+	// A timeout is not a protocol violation. Retain the outstanding sequence;
+	// the next request must authenticate and drain its reply before sending
+	// another packet. This bounds callback latency without disabling the mount
+	// during normal GC suspension or transient database contention.
+	private JSONValue receiveReply(out bool received) {
+		received = false;
+		pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		int ready = poll(&pfd, 1, NAMESPACE_TIMEOUT_MS);
+		if (ready == 0 || (ready < 0 && errno == EINTR)) {
+			fuseDiagnostic(2, "namespace reply pending; returning EAGAIN");
+			return parseJSON(`{"status":"busy"}`);
 		}
-		if (fd < 0) {
-			return parseJSON(`{"status":"unavailable"}`);
+		if (ready != 1 || !(pfd.revents & POLLIN)) throw new OnDemandException("namespace reply unavailable");
+		char[NAMESPACE_MAX_PACKET + 1] reply;
+		auto count = receiveNamespacePacket(fd, reply[], parentPid, expectedUid, expectedGid);
+		if (count <= 0 || count > NAMESPACE_MAX_PACKET) throw new OnDemandException("invalid namespace reply or peer credentials");
+		auto packet = reply[0 .. cast(size_t) count];
+		string prefix = namespaceReplyPrefix(sequence);
+		if (packet.length < prefix.length || packet[0 .. prefix.length] != prefix) throw new OnDemandException("invalid namespace response sequence");
+		auto response = parseJSON(packet[prefix.length .. $].idup);
+		string status = response["status"].str;
+		if (status == "ok" && pendingOperation != NamespaceOperation.lookup) {
+			auto names = response["names"].array;
+			auto moreType = response["more"].type();
+			if (moreType != JSONType.true_ && moreType != JSONType.false_) throw new OnDemandException("invalid namespace continuation");
+			bool more = moreType == JSONType.true_;
+			if (names.length > 128 || (more && names.length == 0)) throw new OnDemandException("invalid namespace listing page");
+			foreach (name; names) {
+				if (!validOnDemandNamespaceChild(pendingPath, name.str)) throw new OnDemandException("invalid namespace name");
+			}
+		} else if (status == "ok") {
+			string itemType = response["type"].str;
+			string itemSize = response["size"].str;
+			auto residency = response["hydrationState"].integer;
+			// Access the integer now, so malformed times cannot reach stat().
+			auto modified = response["mtimeSeconds"].integer;
+			if ((itemType != "root" && itemType != "dir" && itemType != "file") || residency < 0 || residency > 2 || itemSize.length > 20) {
+				throw new OnDemandException("invalid namespace metadata");
+			}
+			foreach (c; itemSize) {
+				if (c < '0' || c > '9') {
+					throw new OnDemandException("invalid namespace size");
+				}
+			}
+			if (residency == 2 && (itemType != "file" || itemSize.length == 0 || to!ulong(itemSize) > cast(ulong) long.max)) {
+				throw new OnDemandException("invalid cloud-only metadata");
+			}
+			fuseDiagnostic(2, format("namespace lookup path=%s type=%s size=%s hydrationState=%s", JSONValue(pendingPath).toString(), itemType, itemSize, residency));
+		} else if (status != "busy" && status != "not_found" && status != "unavailable" &&
+			status != "response_too_large" && status != "unrepresentable") {
+			throw new OnDemandException("invalid namespace response status");
 		}
+		++sequence;
+		pending = false;
+		pendingPath = null;
+		received = true;
+		return response;
+	}
+
+	JSONValue query(const(char)[] path, NamespaceOperation operation = NamespaceOperation.lookup) {
+		if (!validOnDemandNamespacePath(path)) return parseJSON(`{"status":"invalid_request"}`);
+		if (fd < 0) return parseJSON(`{"status":"unavailable"}`);
 		try {
-			if (sequence == ulong.max) {
-				throw new OnDemandException("namespace sequence exhausted");
+			bool received;
+			if (pending) {
+				// A previous FUSE request returned EAGAIN. Its eventual reply is
+				// not a reply to this request, even when the path is the same.
+				receiveReply(received);
+				if (!received) return parseJSON(`{"status":"busy"}`);
 			}
-			string request = namespaceRequestPrefix(sequence, listChildren) ~ path.idup;
-			if (send(fd, request.ptr, request.length, MSG_NOSIGNAL) != cast(long) request.length) {
-				throw new OnDemandException("namespace request send failed");
-			}
-			pollfd pfd;
-			pfd.fd = fd;
-			pfd.events = POLLIN;
-			if (poll(&pfd, 1, NAMESPACE_TIMEOUT_MS) != 1 || !(pfd.revents & POLLIN)) {
-				throw new OnDemandException("namespace reply unavailable or timed out");
-			}
-			char[NAMESPACE_MAX_PACKET + 1] reply;
-			auto count = receiveNamespacePacket(fd, reply[], parentPid, expectedUid, expectedGid);
-			if (count <= 0 || count > NAMESPACE_MAX_PACKET) {
-				throw new OnDemandException("invalid namespace reply or peer credentials");
-			}
-			auto packet = reply[0 .. cast(size_t) count];
-			string prefix = namespaceReplyPrefix(sequence);
-			if (packet.length < prefix.length || packet[0 .. prefix.length] != prefix) {
-				throw new OnDemandException("invalid namespace response sequence");
-			}
-			auto response = parseJSON(packet[prefix.length .. $].idup);
-			string status = response["status"].str;
-			if (status == "ok" && listChildren) {
-				auto names = response["names"].array;
-				if (names.length > 128) {
-					throw new OnDemandException("invalid namespace listing");
-				}
-				foreach (name; names) {
-					string component = name.str;
-					if (component.length == 0 || !validNamespacePath("/" ~ component) || component == "." || component == "..") {
-						throw new OnDemandException("invalid namespace name");
-					}
-					foreach (c; component) {
-						if (c == '/') {
-							throw new OnDemandException("invalid namespace component");
-						}
-					}
-				}
-			} else if (status == "ok") {
-				string itemType = response["type"].str;
-				string itemSize = response["size"].str;
-				auto residency = response["hydrationState"].integer;
-				// Access the integer now, so malformed times cannot reach stat().
-				auto modified = response["mtimeSeconds"].integer;
-				if ((itemType != "root" && itemType != "dir" && itemType != "file") || residency < 0 || residency > 2 || itemSize.length > 20) {
-					throw new OnDemandException("invalid namespace metadata");
-				}
-				foreach (c; itemSize) {
-					if (c < '0' || c > '9') {
-						throw new OnDemandException("invalid namespace size");
-					}
-				}
-				if (residency == 2 && (itemType != "file" || itemSize.length == 0 || to!ulong(itemSize) > cast(ulong) long.max)) {
-					throw new OnDemandException("invalid cloud-only metadata");
-				}
-				fuseDiagnostic(2, format("namespace lookup path=%s type=%s size=%s hydrationState=%s", JSONValue(path.idup).toString(), itemType, itemSize, residency));
-			} else if (status != "busy" && status != "not_found" && status != "unavailable" && status != "response_too_large") {
-				throw new OnDemandException("invalid namespace response status");
-			}
-			++sequence;
-			return response;
+			if (sequence == ulong.max) throw new OnDemandException("namespace sequence exhausted");
+			string request = namespaceRequestPrefix(sequence, operation) ~ path.idup;
+			auto sent = send(fd, request.ptr, request.length, MSG_NOSIGNAL);
+			if (sent < 0 && (errno == EAGAIN || errno == EINTR)) return parseJSON(`{"status":"busy"}`);
+			if (sent != cast(long) request.length) throw new OnDemandException("namespace request send failed");
+			pending = true;
+			pendingOperation = operation;
+			pendingPath = path.idup;
+			return receiveReply(received);
 		} catch (Exception e) {
 			closeChannel();
 			fuseDiagnostic(1, "namespace channel disabled: invalid or unavailable response");
@@ -335,8 +320,11 @@ public:
 	}
 
 	bool probe(const(char)[] path, int level) {
+		// Readiness requires an actual authenticated response, not a local timeout.
+		auto before = sequence;
 		auto response = query(path);
-		return response["status"].str != "unavailable" && response["status"].str != "invalid_request";
+		return fd >= 0 && sequence > before && !pending &&
+			response["status"].str != "unavailable" && response["status"].str != "invalid_request";
 	}
 
 }
@@ -360,8 +348,8 @@ private:
     }
 
 	// Translate transport/database failures separately from an authoritative miss.
-	JSONValue namespaceLookup(const(char)[] path, bool listChildren = false) {
-		auto response = namespaceClient.query(path, listChildren);
+	JSONValue namespaceLookup(const(char)[] path, NamespaceOperation operation = NamespaceOperation.lookup) {
+		auto response = namespaceClient.query(path, operation);
 		switch (response["status"].str) {
 			case "ok":
 			case "not_found":
@@ -370,6 +358,8 @@ private:
 				throw new FuseException(EAGAIN);
 			case "response_too_large":
 				throw new FuseException(EOVERFLOW);
+			case "unrepresentable":
+				throw new FuseException(ENAMETOOLONG);
 			case "invalid_request":
 				throw new FuseException(EINVAL);
 			default:
@@ -520,16 +510,29 @@ public:
 		} catch (Exception) {
 			throw new FuseException(EIO);
 		}
-		auto response = namespaceLookup(path, true);
-		if (response["status"].str == "ok") {
+		// libfuse receives names only after the complete enumeration succeeds.
+		// No page error (including a concurrent change) can leak a partial list.
+		auto operation = NamespaceOperation.listStart;
+		bool[string] cloudSeen;
+		while (true) {
+			auto response = namespaceLookup(path, operation);
+			if (response["status"].str == "not_found") {
+				if (operation == NamespaceOperation.listNext) throw new FuseException(EAGAIN);
+				break;
+			}
 			foreach (nameValue; response["names"].array) {
 				string name = nameValue.str;
+				if (name in cloudSeen) throw new FuseException(EIO); // ambiguous DB namespace
+				cloudSeen[name] = true;
 				if (!(name in seen)) {
 					seen[name] = true;
 					result ~= name;
 				}
 			}
+			if (response["more"].type() != JSONType.true_) break;
+			operation = NamespaceOperation.listNext;
 		}
+
 		return result;
 	}
 
@@ -675,7 +678,14 @@ int runOnDemandFuseHelper(string physicalDirectoryFdArgument, string syncDirecto
         scope(exit) namespaceClient.closeChannel();
         // Root may not have been populated yet on first run. The reply itself
         // proves the communication channel; subsequent lookups are diagnostic.
-		if (!namespaceClient.probe("/", 1)) {
+		bool channelReady;
+		foreach (_; 0 .. 20) {
+			if (namespaceClient.probe("/", 1)) {
+				channelReady = true;
+				break;
+			}
+		}
+		if (!channelReady) {
 			throw new OnDemandException("Unable to establish authenticated namespace channel");
 		}
         auto operations = new OnDemandPassthroughOperations(physicalDirectoryFd, namespaceClient);
@@ -709,6 +719,7 @@ private:
 		scope(exit) shutdown(namespaceFd, SHUT_RDWR);
 		char[NAMESPACE_MAX_PACKET + 1] request;
 		ulong sequence = 1;
+		OnDemandListingCursor cursor;
 		while (sequence < ulong.max) {
 			pollfd pfd;
 			pfd.fd = namespaceFd;
@@ -725,32 +736,42 @@ private:
 				break;
 			}
 			auto packet = request[0 .. cast(size_t) count];
-			bool listChildren = false;
-			string prefix = namespaceRequestPrefix(sequence);
+			NamespaceOperation operation = NamespaceOperation.lookup;
+			string prefix = namespaceRequestPrefix(sequence, operation);
 			if (packet.length < prefix.length || packet[0 .. prefix.length] != prefix) {
-				listChildren = true;
-				prefix = namespaceRequestPrefix(sequence, true);
+				operation = NamespaceOperation.listStart;
+				prefix = namespaceRequestPrefix(sequence, operation);
 				if (packet.length < prefix.length || packet[0 .. prefix.length] != prefix) {
-					break;
+					operation = NamespaceOperation.listNext;
+					prefix = namespaceRequestPrefix(sequence, operation);
+					if (packet.length < prefix.length || packet[0 .. prefix.length] != prefix) break;
 				}
 			}
 			auto path = packet[prefix.length .. $];
-			if (!validNamespacePath(path)) {
-				break;
-			}
+			if (!validOnDemandNamespacePath(path)) break;
 			string reply;
+			string replyPrefix = namespaceReplyPrefix(sequence);
 			try {
 				string relativePath = path == "/" ? "." : "." ~ path.idup;
-				reply = itemDB.lookupOnDemandMetadata(relativePath, rootDriveId, listChildren);
+				if (operation == NamespaceOperation.lookup) {
+					cursor = OnDemandListingCursor.init;
+					reply = itemDB.lookupOnDemandMetadata(relativePath, rootDriveId);
+				} else {
+					reply = itemDB.listOnDemandChildren(relativePath, rootDriveId, cursor,
+						operation == NamespaceOperation.listNext, NAMESPACE_MAX_PACKET - replyPrefix.length);
+				}
 			} catch (Exception e) {
+				cursor = OnDemandListingCursor.init;
 				reply = `{"status":"unavailable"}`;
 			}
-			string replyPrefix = namespaceReplyPrefix(sequence);
+
 			if (reply.length > NAMESPACE_MAX_PACKET - replyPrefix.length) {
 				reply = `{"status":"response_too_large"}`;
 			}
 			reply = replyPrefix ~ reply;
-			if (send(namespaceFd, reply.ptr, reply.length, MSG_NOSIGNAL) != cast(long) reply.length) {
+			typeof(send(namespaceFd, reply.ptr, reply.length, MSG_NOSIGNAL)) sent;
+			do { sent = send(namespaceFd, reply.ptr, reply.length, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
+			if (sent != cast(long) reply.length) {
 				break;
 			}
 			++sequence;
@@ -797,7 +818,7 @@ public:
 			stat_t physicalStat;
 			stat_t mountedStat;
 			if (fstat(physicalDirectoryFd, &physicalStat) != 0 ||
-				stat(toStringz(syncDirectory), &mountedStat) != 0 ||
+				withOnDemandMountAccess(() => stat(toStringz(syncDirectory), &mountedStat)) != 0 ||
 				physicalStat.st_dev == mountedStat.st_dev || !S_ISDIR(mountedStat.st_mode)) {
 				if (debugLogging) addLogEntry("OneDrive residency emblems: skipped; active FUSE overlay could not be verified", ["debug"]);
 				return;
@@ -956,7 +977,7 @@ public:
 				throw new OnDemandException("Unable to check experimental FUSE helper during startup (errno " ~ to!string(errno) ~ ")");
 			}
 			stat_t visibleStat;
-			if (stat(toStringz(syncDirectory), &visibleStat) == 0 &&
+			if (withOnDemandMountAccess(() => stat(toStringz(syncDirectory), &visibleStat)) == 0 &&
 				S_ISDIR(visibleStat.st_mode) && visibleStat.st_dev != backingStat.st_dev) {
 				running = true;
 				if (debugLogging) addLogEntry("Experimental on-demand FUSE overlay is accessible; mount verified", ["debug"]);

@@ -14,6 +14,54 @@ import std.conv;
 import std.traits : EnumMembers;
 version (OnDemand) {
 	import core.sync.mutex : Mutex;
+	import std.utf : validate;
+}
+
+version (OnDemand) {
+	// The listing cursor is private to the authenticated namespace session.
+	// Row IDs are positioning tokens only, never remote identity.
+	struct OnDemandListingCursor {
+		private string path, driveId, parentId, lastRowId, changes, dataVersion;
+		private ulong vacuumGeneration;
+		private bool active;
+	}
+
+	bool validOnDemandNamespacePath(const(char)[] path) {
+		if (path.length == 0 || path.length > 4095 || path[0] != '/') {
+			return false;
+		}
+		if (path == "/") {
+			return true;
+		}
+		// Do not let malformed UTF-8 reach the existing database path resolver.
+		// Use indexed bytes for component checks, avoiding implicit Unicode decoding.
+		try {
+			validate(path);
+		} catch (Exception e) {
+			return false;
+		}
+		size_t depth;
+		size_t start = 1;
+		for (size_t i = 1; i <= path.length; ++i) {
+			if (i < path.length && path[i] == '\0') {
+				return false;
+			}
+			if (i == path.length || path[i] == '/') {
+				auto part = path[start .. i];
+				if (part.length == 0 || part.length > 255 || part == "." || part == ".." || ++depth > 128) {
+					return false;
+				}
+				start = i + 1;
+			}
+		}
+		return true;
+	}
+
+	bool validOnDemandNamespaceChild(const(char)[] directory, const(char)[] name) {
+		foreach (c; name) if (c == '/') return false;
+		return name.length != 0 && validOnDemandNamespacePath(
+			(directory == "/" ? "/" : directory ~ "/") ~ name);
+	}
 }
 
 // What other modules that we have created do we need to import?
@@ -265,6 +313,7 @@ final class ItemDatabase {
 		// The recursive mutex implements Object.Monitor, retaining all existing
 		// synchronized(databaseLock) semantics while permitting a tryLock.
 		private Mutex databaseLock;
+		private ulong namespaceVacuumGeneration;
 	} else {
 		private Object databaseLock;
 	}
@@ -1007,7 +1056,7 @@ final class ItemDatabase {
 			return true;
 		}
 
-		string lookupOnDemandMetadata(string path, string rootDriveId, bool listChildren = false) {
+		string lookupOnDemandMetadata(string path, string rootDriveId) {
 			if (!databaseLock.tryLock()) {
 				return `{"status":"busy"}`;
 			}
@@ -1018,27 +1067,6 @@ final class ItemDatabase {
 			Item item;
 			if (!resolveNamespaceItem(path, rootDriveId, item)) {
 				return `{"status":"not_found"}`;
-			}
-			if (listChildren) {
-				if (item.type != ItemType.dir && item.type != ItemType.root) {
-					return `{"status":"not_found"}`;
-				}
-				// Preview limit: never return a silently truncated directory. The
-				// authenticated transport applies its own packet byte limit as well.
-				auto query = db.prepare("SELECT name FROM item WHERE driveId = ?1 AND parentId = ?2 AND type = 'file' AND hydrationState = 2 ORDER BY name LIMIT 129");
-				scope(exit) query.finalise();
-				query.bind(1, item.driveId);
-				query.bind(2, item.id);
-				string[] names;
-				auto rows = query.execStrictRead();
-				while (!rows.empty) {
-					if (names.length >= 128) {
-						return `{"status":"response_too_large"}`;
-					}
-					names ~= rows.front[0].idup;
-					rows.step();
-				}
-				return JSONValue(["status": JSONValue("ok"), "names": JSONValue(names)]).toString();
 			}
 			return JSONValue([
 				"status": JSONValue("ok"),
@@ -1054,6 +1082,93 @@ final class ItemDatabase {
 				"hydrationState": JSONValue(cast(int) item.hydrationState)
 			]).toString();
 		}
+
+		// SQLite's connection is shared with the sync engine and exclusively locked.
+		// total_changes() detects even rolled-back writes conservatively; data_version
+		// additionally detects commits by other connections on SQLite that exposes it.
+		private string namespaceRevision(string sql) {
+			auto statement = db.prepare(sql);
+			scope(exit) statement.finalise();
+			auto rows = statement.execStrictRead();
+			return rows.empty ? null : rows.front[0].idup;
+		}
+
+		// A bounded page releases the database lock before any IPC wait. Reject a
+		// changed revision rather than emitting an inconsistent successful listing.
+		string listOnDemandChildren(string path, string rootDriveId, ref OnDemandListingCursor cursor,
+			bool continuation, size_t byteBudget) {
+			if (!databaseLock.tryLock()) {
+				cursor = OnDemandListingCursor.init;
+				return `{"status":"busy"}`;
+			}
+			scope(exit) databaseLock.unlock();
+			bool keepCursor = false;
+			scope(exit) { if (!keepCursor) cursor = OnDemandListingCursor.init; }
+			if (!databaseInitialised || db.inTransaction()) return `{"status":"busy"}`;
+			auto changes = namespaceRevision("SELECT total_changes()");
+			auto dataVersion = namespaceRevision("PRAGMA data_version");
+			if (changes.empty) return `{"status":"unavailable"}`;
+			if (continuation) {
+				if (!cursor.active || cursor.path != path || cursor.driveId != rootDriveId) return `{"status":"busy"}`;
+				if (cursor.changes != changes || cursor.dataVersion != dataVersion ||
+					cursor.vacuumGeneration != namespaceVacuumGeneration) return `{"status":"busy"}`;
+			} else {
+				cursor = OnDemandListingCursor.init;
+				Item item;
+				if (!resolveNamespaceItem(path, rootDriveId, item) || (item.type != ItemType.dir && item.type != ItemType.root))
+					return `{"status":"not_found"}`;
+				cursor.path = path;
+				cursor.driveId = rootDriveId;
+				cursor.parentId = item.id;
+				cursor.changes = changes;
+				cursor.dataVersion = dataVersion;
+				cursor.vacuumGeneration = namespaceVacuumGeneration;
+			}
+
+			// The existing (driveId,parentId) index also orders the matching row IDs.
+			// A keyset seek avoids an OFFSET scan or re-sorting all children per page.
+			auto query = db.prepare(continuation ?
+				"SELECT rowid,name,length(CAST(name AS BLOB)) FROM item INDEXED BY item_children_idx WHERE driveId=?1 AND parentId=?2 AND rowid>CAST(?3 AS INTEGER) AND type='file' AND hydrationState=2 ORDER BY rowid LIMIT 129" :
+				"SELECT rowid,name,length(CAST(name AS BLOB)) FROM item INDEXED BY item_children_idx WHERE driveId=?1 AND parentId=?2 AND type='file' AND hydrationState=2 ORDER BY rowid LIMIT 129");
+			scope(exit) query.finalise();
+			query.bind(1, rootDriveId);
+			query.bind(2, cursor.parentId);
+			if (continuation) query.bind(3, cursor.lastRowId);
+			string lastRowId = cursor.lastRowId;
+			string reply = `{"status":"ok","names":[`;
+			immutable string moreSuffix = `],"more":false}`;
+			size_t count;
+			string directory = path == "." ? "/" : path[1 .. $];
+			auto rows = query.execStrictRead();
+			while (!rows.empty && count < 128) {
+				auto name = rows.front[1];
+				// The SQLite text wrapper exposes C strings. Detect embedded NUL
+				// explicitly via the original byte length before using the name.
+				if (name.length != to!size_t(rows.front[2]) || !validOnDemandNamespaceChild(directory, name)) {
+					addLogEntry("WARNING: On-demand directory contains a filename that cannot be represented locally: " ~ path, ["info"]);
+					return `{"status":"unrepresentable"}`;
+				}
+				string encoded = JSONValue(name.idup).toString();
+				if (reply.length + (count ? 1 : 0) + encoded.length + moreSuffix.length > byteBudget) {
+					if (!count) return `{"status":"response_too_large"}`;
+					break;
+				}
+				if (count) reply ~= ",";
+				reply ~= encoded;
+				lastRowId = rows.front[0].idup;
+				++count;
+				rows.step();
+			}
+			bool more = !rows.empty;
+			query.finalise();
+			if (namespaceRevision("PRAGMA data_version") != dataVersion ||
+				namespaceRevision("SELECT total_changes()") != changes) return `{"status":"busy"}`;
+			cursor.lastRowId = lastRowId;
+			cursor.active = more;
+			keepCursor = more;
+			return reply ~ (more ? `],"more":true}` : moreSuffix);
+		}
+
 	}
 
 	// same as selectByPath() but it does not traverse remote folders, returns the remote element if that is what is required
@@ -1710,6 +1825,8 @@ final class ItemDatabase {
 				// Ensure there are no pending operations by performing a PASSIVE checkpoint
 				db.exec("PRAGMA wal_checkpoint(PASSIVE);");
 				
+				// VACUUM may renumber row IDs without changing total_changes().
+				version (OnDemand) { ++namespaceVacuumGeneration; }
 				// Prepare and execute VACUUM statement
 				Statement stmt = db.prepare("VACUUM;");
 				scope(exit) stmt.finalise();  // Ensure the statement is finalised when we exit

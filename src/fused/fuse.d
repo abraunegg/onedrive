@@ -152,7 +152,10 @@ extern(System)
             {
                 foreach(file; t.readdir(path[0..path.strlen]))
                 {
-                    filler(buf, toStringz(file), null, 0, cast(fuse_fill_dir_flags) 0);
+                    // With the full-list, zero-offset mode libfuse expands the
+                    // buffer. A failure cannot be reported as a complete list.
+                    if (filler(buf, toStringz(file), null, 0, cast(fuse_fill_dir_flags) 0) != 0)
+                        return -errno.EOVERFLOW;
                 }
                 return 0;
             })();
