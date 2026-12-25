@@ -3064,6 +3064,18 @@ class SyncEngine {
 				} else if (appConfig.getValueBool("skip_dotfiles") &&
 					pathExcludedByDotfiles(computeItemPath(existingDatabaseItem.driveId, existingDatabaseItem.id))) {
 					if (verboseLogging) {addLogEntry("Ignoring online deletion for excluded dotfile: " ~ existingDatabaseItem.name, ["verbose"]);}
+				} else if (appConfig.getValueBool("on_demand") && existingDatabaseItem.hydrationState == HydrationState.cloudOnly) {
+					// Never delete physical content on the strength of a preview row.
+					if (!shouldDeferDeletedItemsFromRawDelta()) {
+						string path = computeItemPath(existingDatabaseItem.driveId, existingDatabaseItem.id);
+						if (localPathExistsForConsistency(path)) {
+							throw new Exception("Cloud-only online deletion conflicts with physical content: " ~ path);
+						}
+						itemDB.deleteById(existingDatabaseItem.driveId, existingDatabaseItem.id);
+						if (itemDB.idInLocalDatabase(existingDatabaseItem.driveId, existingDatabaseItem.id)) {
+							throw new Exception("Unable to confirm cloud-only metadata deletion: " ~ path);
+						}
+					}
 				// An online deletion in --download-only mode without cleanup must
 				// preserve the local item and its database identity. This guard
 				// applies only to deletion events: online content updates still
@@ -3201,6 +3213,10 @@ class SyncEngine {
 			string thisItemName = onedriveJSONItem["name"].str;
 			string thisItemDriveId = onedriveJSONItem["parentReference"]["driveId"].str;
 			string thisItemParentId = onedriveJSONItem["parentReference"]["id"].str;
+
+			if (appConfig.getValueBool("on_demand") && (isItemRemote(onedriveJSONItem) || thisItemDriveId != appConfig.defaultDriveId)) {
+				continue;
+			}
 
 			// Create an empty item struct for an existing DB item
 			Item existingDatabaseItem;
@@ -4064,6 +4080,19 @@ class SyncEngine {
 		// - Is not currently cached in the local database
 		// As such, we should not be doing any other checks here to determine if the JSON item is wanted .. it is
 
+		// For the read-only preview, only a positively absent ordinary file may
+		// become cloud-only. Existing local content uses normal preservation.
+		if (appConfig.getValueBool("on_demand")) {
+			if (newDatabaseItem.type == ItemType.remote || newDatabaseItem.driveId != appConfig.defaultDriveId) {
+				addLogEntry("Skipping shared item in experimental on-demand preview: " ~ newItemPath, ["verbose"]);
+				return;
+			}
+			if (newDatabaseItem.type == ItemType.file && !localPathExistsForConsistency(newItemPath)) {
+				saveCloudOnlyPreviewItem(newDatabaseItem, onedriveJSONItem, newItemPath);
+				return;
+			}
+		}
+
 		if (exists(newItemPath)) {
 			if (debugLogging) {addLogEntry("Path on local disk already exists", ["debug"]);}
 			// Issue #2209 fix - test if path is a bad symbolic link
@@ -4334,6 +4363,9 @@ class SyncEngine {
 		// How to handle this Potentially New Local Item JSON ?
 		final switch (newDatabaseItem.type) {
 			case ItemType.file:
+				if (appConfig.getValueBool("on_demand")) {
+					throw new Exception("Unclassified physical content conflicts with the online file: " ~ newItemPath);
+				}
 				// Add to the file to the download array for processing later
 				fileJSONItemsToDownload ~= onedriveJSONItem;
 				goto functionCompletion;
@@ -4772,6 +4804,16 @@ class SyncEngine {
 			displayFunctionProcessingStart(thisFunctionName, logKey);
 		}
 
+		// Cloud-only updates have no local bytes to rename or replace. A physical
+		// collision is retained and the preview stops instead of overwriting it.
+		if (appConfig.getValueBool("on_demand") && existingDatabaseItem.hydrationState == HydrationState.cloudOnly) {
+			if (changedOneDriveItem.type != ItemType.file || localPathExistsForConsistency(existingItemPath) || localPathExistsForConsistency(changedItemPath)) {
+				throw new Exception("Cloud-only namespace conflicts with a physical item or unsupported type; stopping to preserve local data");
+			}
+			saveCloudOnlyPreviewItem(changedOneDriveItem, onedriveJSONItem, changedItemPath);
+			return;
+		}
+
 		// Track whether the online item changed location and whether its file
 		// content identity also changed. A move and content update can arrive in
 		// the same delta item; moving the old local bytes does not apply the new
@@ -5131,6 +5173,7 @@ class SyncEngine {
 		// Function variables
 		bool downloadFailed = false;
 		bool downloadTransferCompleted = false;
+		bool downloadResidencyValidated = false;
 		bool applyAuthoritativeTimestamp = false;
 		string OneDriveFileXORHash;
 		string OneDriveFileSHA256Hash;
@@ -5167,6 +5210,18 @@ class SyncEngine {
 		// Calculate this items path
 		string newItemPath = computeItemPath(downloadDriveId, downloadParentId) ~ "/" ~ downloadItemName;
 		if (debugLogging) {addLogEntry("JSON Item calculated full path for download is: " ~ newItemPath, ["debug"]);}
+
+		if (appConfig.getValueBool("on_demand")) {
+			Item resident;
+			if (!itemDB.selectById(downloadDriveId, downloadItemId, resident) || resident.hydrationState != HydrationState.hydrated ||
+				!exists(newItemPath) || isSymlink(newItemPath) || !isFile(newItemPath)) {
+				addLogEntry("ERROR: Blocked unexpected content download in experimental on-demand preview: " ~ newItemPath);
+				if (!canFind(fileDownloadFailures, newItemPath)) {
+					fileDownloadFailures ~= newItemPath;
+				}
+				return;
+			}
+		}
 
 		// A downloaded live item must have a real Microsoft Graph filesystem timestamp.
 		// Do not download an item when its authoritative timestamp is unavailable because
@@ -5284,6 +5339,7 @@ class SyncEngine {
 					// facts about the completed transfer. All integrity inspection and the
 					// decision whether that download is acceptable remain here in sync.d.
 					bool delegate(DownloadCommitInfo) inspectDownloadBeforeCommit = (DownloadCommitInfo downloadCommitInfo) {
+						downloadResidencyValidated = false;
 						// Preserve the transfer-only timing boundary used by displayTransferMetrics().
 						downloadTransferEndTime = downloadCommitInfo.transferEndTime;
 
@@ -5329,6 +5385,8 @@ class SyncEngine {
 							}
 
 							if ((downloadFileSize == jsonFileSize) && (downloadedFileHash == onlineFileHash)) {
+								// A non-empty remote hash and reported size establish residency evidence.
+								downloadResidencyValidated = !onlineFileHash.empty && hasFileSize(onedriveJSONItem);
 								// Downloaded file matches size and hash
 								if (debugLogging) {addLogEntry("Downloaded file matches reported size and reported file hash", ["debug"]);}
 
@@ -5670,8 +5728,9 @@ class SyncEngine {
 				// As no download failure, calculate transfer metrics in a consistent manner
 				displayTransferMetrics(newItemPath, jsonFileSize, downloadTransferStartTime, downloadTransferEndTime, downloadWorkflowStartTime, Clock.currTime());
 
-				// Save this item into the database
-				saveItem(onedriveJSONItem);
+				// Only a validated, promoted canonical file establishes residency.
+				// The existing save path still owns all Graph metadata.
+				saveItem(onedriveJSONItem, validatedFileResidency(newItemPath, downloadTransferCompleted && downloadResidencyValidated && jsonFileSize >= 0, cast(ulong) jsonFileSize));
 
 				// If we are in a --dry-run situation - if we are, we need to track that we faked the download
 				if (dryRun) {
@@ -5778,6 +5837,67 @@ class SyncEngine {
 		if (appConfig.getValueBool("display_processing_time") && debugLogging) {
 			// Combine module name & running Function
 			displayFunctionProcessingTime(thisFunctionName, functionStartTime, Clock.currTime(), logKey);
+		}
+	}
+
+	// Commit a positively absent file as metadata only. This is independent of
+	// content integrity validation: no bytes are claimed to be resident.
+	private void saveCloudOnlyPreviewItem(Item item, JSONValue onlineItem, string path) {
+		if (!hasFileSize(onlineItem) || onlineItem["size"].integer < 0 || isMalware(onlineItem)) {
+			throw new Exception("Cannot establish valid cloud-only file metadata: " ~ path);
+		}
+		string parent = dirName(path);
+		if (parent.empty) {
+			parent = ".";
+		}
+		if (!localPathExistsForConsistency(parent) || !isDir(parent) || isSymlink(parent) || localPathExistsForConsistency(path)) {
+			throw new Exception("Cloud-only item does not have an unoccupied physical parent path: " ~ path);
+		}
+		item.size = to!string(onlineItem["size"].integer);
+		item.hydrationState = HydrationState.cloudOnly;
+		item.syncStatus = "Y";
+		itemDB.upsert(item, true);
+		// A failed write must not silently advance the online delta cursor.
+		Item stored;
+		if (!itemDB.selectById(item.driveId, item.id, stored) || stored.hydrationState != HydrationState.cloudOnly ||
+			stored.name != item.name || stored.parentId != item.parentId || stored.eTag != item.eTag ||
+			stored.cTag != item.cTag || stored.size != item.size || stored.mtime != item.mtime || stored.syncStatus != "Y") {
+			throw new Exception("Unable to confirm cloud-only metadata commit: " ~ path);
+		}
+	}
+
+	// Residency classification reuses the existing validated local file paths.
+	private bool classifyOnDemandResidency() {
+		return appConfig.getValueBool("on_demand") && !dryRun && !(uploadOnly && localDeleteAfterUpload);
+	}
+
+	private HydrationState validatedFileResidency(string path, bool validated, ulong expectedSize) {
+		if (!validated || !classifyOnDemandResidency()) return HydrationState.unknown;
+		try {
+			if (!isSymlink(path) && isFile(path) && getSize(path) == expectedSize)
+				return HydrationState.hydrated;
+		} catch (Exception e) {
+			if (debugLogging) {addLogEntry("Unable to establish file residency: " ~ path ~ " - " ~ e.msg, ["debug"]);}
+		}
+		return HydrationState.unknown;
+	}
+
+	// Existing version-20 records remain unclassified until the existing hash
+	// machinery positively verifies their bytes. Timestamp equality alone is
+	// insufficient. Already classified files incur no additional hash work.
+	private void classifyExistingFileResidency(Item item, string path) {
+		if (!classifyOnDemandResidency() || item.hydrationState != HydrationState.unknown) return;
+		if (item.type != ItemType.file && !(item.type == ItemType.remote && item.remoteType == ItemType.file)) return;
+		if (item.size.empty || (item.quickXorHash.empty && item.sha256Hash.empty)) return;
+		try {
+			ulong expectedSize = to!ulong(item.size);
+			if (validatedFileResidency(path, true, expectedSize) != HydrationState.hydrated) return;
+			auto before = getUploadSourceIdentity(path);
+			if (!testFileHash(path, item)) return;
+			if (validatedFileResidency(path, true, expectedSize) != HydrationState.hydrated || getUploadSourceIdentity(path) != before) return;
+			itemDB.markHydratedIfCurrent(item);
+		} catch (Exception e) {
+			if (debugLogging) {addLogEntry("Unable to classify existing file residency: " ~ path ~ " - " ~ e.msg, ["debug"]);}
 		}
 	}
 
@@ -6681,6 +6801,9 @@ class SyncEngine {
 	// the local bytes match originItem. In that mode, never promote a concurrent
 	// remote content change returned by the metadata PATCH into the database.
 	void uploadLastModifiedTime(Item originItem, string driveId, string id, SysTime mtime, string eTag, bool preserveAppliedContentState = false) {
+		if (appConfig.getValueBool("on_demand")) {
+			return;
+		}
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -6924,6 +7047,13 @@ class SyncEngine {
 							retireExcludedDotfileTracking(outOfSyncItem, excludedPath);
 							continue;
 						}
+					}
+
+					if (appConfig.getValueBool("on_demand") && outOfSyncItem.hydrationState == HydrationState.cloudOnly) {
+						if (!localPathExistsForConsistency(computeItemPath(outOfSyncItem.driveId, outOfSyncItem.id))) {
+							itemDB.deleteById(outOfSyncItem.driveId, outOfSyncItem.id);
+						}
+						continue;
 					}
 
 					// Generated /children reconciliation can also discover online
@@ -7274,6 +7404,15 @@ class SyncEngine {
 
 	// Perform the database consistency check on this file item
 	void checkFileDatabaseItemForConsistency(Item dbItem, string localFilePath) {
+		// Expected absence is never a local deletion. The preview does not
+		// reconcile a physical collision automatically.
+		if (dbItem.hydrationState == HydrationState.cloudOnly) {
+			if (localPathExistsForConsistency(localFilePath)) {
+				throw new Exception("Physical content conflicts with cloud-only database state: " ~ localFilePath);
+			}
+			return;
+		}
+
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -7306,6 +7445,7 @@ class SyncEngine {
 						}
 						return;
 					}
+					classifyExistingFileResidency(dbItem, localFilePath);
 					SysTime itemModifiedTime = dbItem.mtime;
 					// Reduce time resolution to seconds before comparing
 					itemModifiedTime.fracSecs = Duration.zero;
@@ -9149,6 +9289,12 @@ class SyncEngine {
 				bool uploadIntegrityPassed;
 				// Check the integrity of the uploaded modified file, if the local file still exists
 				uploadIntegrityPassed = performUploadIntegrityValidationChecks(uploadResponse, localFilePath, thisFileSizeLocal);
+
+				if (validatedFileResidency(localFilePath, uploadIntegrityPassed && !disableUploadValidation && thisFileSizeLocal >= 0, cast(ulong) thisFileSizeLocal) == HydrationState.hydrated) {
+					Item residentItem;
+					if (itemDB.selectById(dbItem.driveId, dbItem.id, residentItem) && hasETag(uploadResponse) && residentItem.eTag == uploadResponse["eTag"].str)
+						itemDB.markHydratedIfCurrent(residentItem);
+				}
 
 				// Update the date / time of the file online to match the local item
 				// Get the local file last modified time
@@ -12252,7 +12398,7 @@ class SyncEngine {
 										zeroDataTraversal = true;
 
 										// Save online item details to the database
-										saveItem(fileDetailsFromOneDrive);
+										saveItem(fileDetailsFromOneDrive, validatedFileResidency(fileToUpload, sameContent && thisFileSize >= 0, cast(ulong) thisFileSize));
 									}
 								} else {
 									// A non-match may be a verified difference or an unknown
@@ -12713,7 +12859,7 @@ class SyncEngine {
 						// the local object as well, consistently for every account type.
 						if (simpleUploadUsed && uploadIntegrityPassed) {
 							// Save the upload response exactly as returned by Microsoft.
-							saveItem(uploadResponse);
+							saveItem(uploadResponse, validatedFileResidency(fileToUpload, uploadIntegrityPassed && !disableUploadValidation && thisFileSize >= 0, cast(ulong) thisFileSize));
 
 							// Preserve existing --upload-only semantics: when operating upload-only,
 							// do not modify the local object after the upload completes.
@@ -12744,7 +12890,7 @@ class SyncEngine {
 										// Successful Personal session upload already preserved the authoritative
 										// local filesystem timestamp in fileSystemInfo.
 										// Save the completed upload response directly; no timestamp PATCH required.
-										saveItem(uploadResponse);
+										saveItem(uploadResponse, validatedFileResidency(fileToUpload, uploadIntegrityPassed && !disableUploadValidation && thisFileSize >= 0, cast(ulong) thisFileSize));
 									} else {
 										// Preserve existing Personal-account integrity-failure handling.
 										uploadLastModifiedTime(parentItem, parentItem.driveId, newFileId, mtime, newFileETag);
@@ -12782,7 +12928,7 @@ class SyncEngine {
 								} else {
 									// integrity checks passed
 									// save the uploadResponse to the database
-									saveItem(uploadResponse);
+									saveItem(uploadResponse, validatedFileResidency(fileToUpload, uploadIntegrityPassed && !disableUploadValidation && thisFileSize >= 0, cast(ulong) thisFileSize));
 								}
 							}
 						}
@@ -13434,6 +13580,10 @@ class SyncEngine {
 
 	// Delete an item on OneDrive
 	void uploadDeletedItem(Item itemToDelete, string path) {
+		if (appConfig.getValueBool("on_demand") || itemToDelete.hydrationState == HydrationState.cloudOnly) {
+			return;
+		}
+
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -13650,6 +13800,9 @@ class SyncEngine {
 
 	// Delete a JSON item on OneDrive
 	void deleteJSONItem(JSONValue onedriveJSONItem, string newItemPath) {
+		if (appConfig.getValueBool("on_demand")) {
+			return;
+		}
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -13976,7 +14129,7 @@ class SyncEngine {
 	}
 
 	// Save JSON item details into the item database
-	void saveItem(JSONValue jsonItem) {
+	void saveItem(JSONValue jsonItem, HydrationState hydrationState = HydrationState.unknown) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -14066,6 +14219,10 @@ class SyncEngine {
 							item.driveId = testProvidedDriveIdForLengthIssue(item.driveId);
 						}
 					}
+
+					// Only explicitly validated file operations may supply residency.
+					if (item.type == ItemType.file || (item.type == ItemType.remote && item.remoteType == ItemType.file))
+						item.hydrationState = hydrationState;
 
 					// Add to the local database
 					if (debugLogging) {addLogEntry("Saving this DB item record: " ~ to!string(item), ["debug"]);}

@@ -435,6 +435,8 @@ class ApplicationConfig {
 		boolValues["disable_upload_validation"] = false;
 		// Do we enable logging?
 		boolValues["enable_logging"] = false;
+		// Experimental FUSE overlay scaffold; disabled by default
+		boolValues["on_demand"] = false;
 		// Do we force HTTP 1.1 for connections to the OneDrive API
 		// - By default we use the curl library default, which should be HTTP2 for most operations governed by the OneDrive API
 		boolValues["force_http_11"] = false;
@@ -900,6 +902,15 @@ class ApplicationConfig {
 
 	// Return a given bool value based on the provided key
 	bool getValueBool(string key) {
+		// on_demand is a compile-time capability. If FUSE3 was unavailable
+		// when the client was built, an on_demand=true configuration entry
+		// is intentionally ignored and behaves as disabled.
+		version (OnDemand) {
+			// On-demand support is available in this build.
+		} else {
+			if (key == "on_demand") return false;
+		}
+
 		auto p = key in boolValues;
 		if (p) {
 			return *p;
@@ -1802,6 +1813,11 @@ class ApplicationConfig {
 		
 		// Config Options as per 'config' file
 		addLogEntry("Config option 'sync_dir'                      = " ~ getValueString("sync_dir"));
+		version (OnDemand) {
+			addLogEntry("Config option 'on_demand'                    = " ~ to!string(getValueBool("on_demand")));
+		} else {
+			addLogEntry("Compile time on-demand support               = false");
+		}
 		
 		// authentication
 		addLogEntry("Config option 'use_intune_sso'                = " ~ to!string(getValueBool("use_intune_sso")));
@@ -2494,7 +2510,22 @@ class ApplicationConfig {
 			addLogEntry("ERROR: --sync and --monitor cannot be used together. Only use one of these options, not both at the same time");
 			operationalConflictDetected = true;
 		}
+
+		// on_demand cannot be used with --sync
+		if ((getValueBool("on_demand")) && (getValueBool("synchronize"))) {
+			addLogEntry("ERROR: The 'on_demand' configuration option cannot be used with --sync. On-demand operation requires --monitor");
+			operationalConflictDetected = true;
+		}
 		
+		// Experimental namespace presentation supports normal monitor operation.
+		// Other unvalidated operating combinations remain excluded.
+		if (getValueBool("on_demand") && getValueBool("monitor") &&
+			(getValueBool("cleanup_local_files") || getValueBool("dry_run") || getValueBool("upload_only") ||
+			 getValueBool("sync_business_shared_items") || !getValueString("single_directory").empty)) {
+			addLogEntry("ERROR: Experimental on-demand presentation does not support cleanup, dry-run, upload-only, shared items or single-directory operation");
+			operationalConflictDetected = true;
+		}
+
 		// --no-remote-delete can ONLY be enabled when --upload-only is used
 		if ((getValueBool("no_remote_delete")) && (!getValueBool("upload_only"))) {
 			addLogEntry("ERROR: --no-remote-delete can only be used with --upload-only");

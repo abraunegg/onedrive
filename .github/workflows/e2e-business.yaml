@@ -23,7 +23,9 @@ jobs:
   e2e_business:
     if: github.repository == 'abraunegg/onedrive'
     runs-on: ubuntu-latest
-    container: fedora:latest
+    container:
+      image: fedora:latest
+      options: --device /dev/fuse --cap-add SYS_ADMIN
     environment:
       name: e2e-business
       deployment: false
@@ -35,9 +37,15 @@ jobs:
         run: |
           dnf -y update
           dnf -y group install development-tools
-          dnf -y install python3 ldc libcurl-devel sqlite-devel dbus-devel jq libfaketime rsync
+          dnf -y install python3 ldc libcurl-devel sqlite-devel dbus-devel jq libfaketime rsync fuse3-devel fuse3
           rpm -q libfaketime
           rpm -ql libfaketime | grep -F 'libfaketimeMT.so.1'
+
+      - name: Verify FUSE prerequisites
+        run: |
+          test -c /dev/fuse
+          command -v fusermount3
+          python3 -c 'import os; fd = os.open("/dev/fuse", os.O_RDWR); os.close(fd)'
 
       - name: Build + local install prefix
         run: |

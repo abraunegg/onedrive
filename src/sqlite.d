@@ -252,7 +252,10 @@ struct Statement {
 		private sqlite3_stmt* pStmt;
 		private const(char)[][] row;
 
-		private this(sqlite3_stmt* pStmt) {
+		private bool strictRead = false;
+
+		private this(sqlite3_stmt* pStmt, bool strictRead = false) {
+			this.strictRead = strictRead;
 			this.pStmt = pStmt;
 			step(); // initialize the range
 		}
@@ -271,6 +274,9 @@ struct Statement {
 			// https://www.sqlite.org/c3ref/step.html
 			int rc = sqlite3_step(pStmt);
 			if (rc == SQLITE_BUSY) {
+				if (strictRead) {
+					throw new SqliteException(rc, getErrorMessage());
+				}
 				// Database is locked by another onedrive process
 				addLogEntry("The database is currently locked by another process - cannot sync");
 				return;
@@ -332,6 +338,12 @@ struct Statement {
 	Result exec() {
 		reset();
 		return Result(pStmt);
+	}
+
+	// Namespace queries must distinguish SQLITE_BUSY from an empty result.
+	Result execStrictRead() {
+		reset();
+		return Result(pStmt, true);
 	}
 	
 	private void reset() {
