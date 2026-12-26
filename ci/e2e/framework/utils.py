@@ -236,9 +236,15 @@ def run_command_logged(
 
 
 def cleanup_drive_identity(output: str) -> tuple[str, str]:
-    """Extract the actual drive and root IDs reported by the running client."""
-    drive = re.search(r"^Default Drive ID:\s*(\S+)\s*$", output, re.MULTILINE)
-    root = re.search(r"^Default Root ID:\s*(\S+)\s*$", output, re.MULTILINE)
+    """Extract the actual drive and root IDs reported by the running client.
+
+    Normal output starts with ``Default ...`` while verbose/debug output
+    prefixes the same lines with ``DEBUG:``.  Both forms are emitted by the
+    client and must identify the same authenticated account.
+    """
+    prefix = r"(?:DEBUG:\s*)?"
+    drive = re.search(rf"^{prefix}Default Drive ID:\s*(\S+)\s*$", output, re.MULTILINE)
+    root = re.search(rf"^{prefix}Default Root ID:\s*(\S+)\s*$", output, re.MULTILINE)
     if not drive or not root:
         raise RuntimeError("Client did not report the actual account drive/root identity")
     return drive.group(1), root.group(1)
