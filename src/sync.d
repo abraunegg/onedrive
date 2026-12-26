@@ -476,7 +476,7 @@ class SyncEngine {
 		return true;
 	}
 
-	private void notifyExpectedLocalFileDownload(string path, bool removedAfterDownload) {
+	private void notifyExpectedLocalFileDownload(string stagingPath, string path, bool removedAfterDownload) {
 		if ((recordExpectedLocalMove is null) &&
 			(recordExpectedLocalFileArrival is null) &&
 			(!removedAfterDownload || recordExpectedLocalRemoval is null)) {
@@ -486,7 +486,7 @@ class SyncEngine {
 		expectedLocalEffectMutex.lock();
 		try {
 			if (recordExpectedLocalMove !is null) {
-				queuedExpectedMoves ~= ExpectedLocalMoveEffect(path ~ ".partial", path);
+				queuedExpectedMoves ~= ExpectedLocalMoveEffect(stagingPath, path);
 			}
 			if (recordExpectedLocalFileArrival !is null) {
 				queuedExpectedFileArrivals ~= path;
@@ -5131,6 +5131,7 @@ class SyncEngine {
 		// Function variables
 		bool downloadFailed = false;
 		bool downloadTransferCompleted = false;
+		string promotedFromPath;
 		bool applyAuthoritativeTimestamp = false;
 		string OneDriveFileXORHash;
 		string OneDriveFileSHA256Hash;
@@ -5289,7 +5290,7 @@ class SyncEngine {
 
 						// Validate only when the requested online version was downloaded. A failed
 						// transfer may deliberately leave an older final file untouched.
-						// The staging pathname is intentionally not exposed to sync.d; onedrive.d
+						// Integrity inspection does not use the staging pathname; onedrive.d
 						// supplies the size and generated/streamed hashes required below.
 
 						// When downloading some files from SharePoint, the OneDrive API reports one file size, 
@@ -5554,9 +5555,9 @@ class SyncEngine {
 
 						// Perform the download with any applicable resume offset. onedrive.d and
 						// curlEngine.d own the complete staging lifecycle. sync.d supplies only
-						// integrity/preservation inspection policy and never sees '.partial'.
+						// integrity/preservation inspection policy; the promoted source is used only for monitor bookkeeping.
 						downloadTransferStartTime = Clock.currTime();
-						auto downloadResponse = downloadFileOneDriveApiInstance.downloadById(downloadDriveId, downloadItemId, newItemPath, jsonFileSize, onlineHash, resumeOffset, inspectDownloadBeforeCommit);
+						auto downloadResponse = downloadFileOneDriveApiInstance.downloadById(downloadDriveId, downloadItemId, newItemPath, jsonFileSize, onlineHash, promotedFromPath, resumeOffset, inspectDownloadBeforeCommit);
 						if (downloadResponse !is null) {
 							// A non-null response means the private staging file passed sync.d's
 							// integrity/preservation inspection and onedrive.d promoted it to
@@ -5610,7 +5611,7 @@ class SyncEngine {
 						}
 
 					} catch (OneDriveException exception) {
-						if (debugLogging) {addLogEntry("downloadFileOneDriveApiInstance.downloadById(downloadDriveId, downloadItemId, newItemPath, jsonFileSize, onlineHash, resumeOffset, inspectDownloadBeforeCommit); generated a OneDriveException", ["debug"]);}
+						if (debugLogging) {addLogEntry("downloadFileOneDriveApiInstance.downloadById(downloadDriveId, downloadItemId, newItemPath, jsonFileSize, onlineHash, promotedFromPath, resumeOffset, inspectDownloadBeforeCommit); generated a OneDriveException", ["debug"]);}
 
 						// Any propagated API exception means that the requested online version was
 						// not downloaded. A pre-existing final path, if present, is still the last
@@ -5720,7 +5721,7 @@ class SyncEngine {
 		// Publish final-path effects only after the download subsystem completed the
 		// transfer and promoted its private staging file into the canonical path.
 		if (!dryRun && downloadTransferCompleted) {
-			notifyExpectedLocalFileDownload(newItemPath, downloadFailed && !exists(newItemPath));
+			notifyExpectedLocalFileDownload(promotedFromPath, newItemPath, downloadFailed && !exists(newItemPath));
 		}
 
 		// Display function processing time if configured to do so
