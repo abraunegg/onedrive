@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import base64
@@ -10,6 +11,8 @@ from operator import xor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from framework.timing import record_command
 
 
 @dataclass
@@ -96,6 +99,7 @@ def run_command_with_startup_retry(
     last_result: CommandResult | None = None
 
     for attempt in range(1, max_attempts + 1):
+        started = time.monotonic()
         completed = subprocess.run(
             command,
             cwd=str(cwd) if cwd else None,
@@ -116,7 +120,9 @@ def run_command_with_startup_retry(
             stderr=completed.stderr,
         )
 
-        if not should_retry_startup_failure(last_result.stdout, last_result.stderr, attempt, max_attempts):
+        retry = should_retry_startup_failure(last_result.stdout, last_result.stderr, attempt, max_attempts)
+        record_command(command, time.monotonic() - started, last_result, attempt=attempt, retry=retry)
+        if not retry:
             return last_result
 
         time.sleep(retry_sleep_seconds)
@@ -229,6 +235,53 @@ def run_command_logged(
     return result
 
 
+def cleanup_drive_identity(output: str) -> tuple[str, str]:
+    """Extract the actual drive and root IDs reported by the running client."""
+    drive = re.search(r"^Default Drive ID:\s*(\S+)\s*$", output, re.MULTILINE)
+    root = re.search(r"^Default Root ID:\s*(\S+)\s*$", output, re.MULTILINE)
+    if not drive or not root:
+        raise RuntimeError("Client did not report the actual account drive/root identity")
+    return drive.group(1), root.group(1)
+
+
+def _cleanup_sync_problem(
+    result: CommandResult,
+    sync_dir: Path,
+    *,
+    download_only: bool,
+    force_children: bool = False,
+) -> str:
+    """Fail closed on partial syncs and unexpected effective filtering."""
+    if result.returncode != 0:
+        return f"client returned status {result.returncode}"
+    output = _combined_output(result.stdout, result.stderr)
+    options = dict(re.findall(r"^Config option '([^']+)'[ \t]*=[ \t]*([^\r\n]*)", output, re.MULTILINE))
+    options = {key: value.strip() for key, value in options.items()}
+    expected = {
+        "sync_dir": str(sync_dir),
+        "skip_file": "", "skip_dir": "", "skip_size": "0",
+        "skip_dotfiles": "false", "skip_symlinks": "false",
+        "check_nosync": "false", "check_nomount": "false",
+        "sync_business_shared_items": "false",
+        "dry_run": "false", "upload_only": "false",
+        "download_only": str(download_only).lower(),
+        "local_first": "false", "mirror_local_state": "false",
+        "no_remote_delete": "false", "read_only_auth_scope": "false",
+        "cleanup_local_files": "false", "permanent_delete": "true",
+        "force_children_scan": str(force_children).lower(),
+    }
+    mismatch = [key for key, value in expected.items() if options.get(key) != value]
+    if mismatch:
+        return "unexpected or unreported runtime cleanup configuration: " + ", ".join(mismatch)
+    if not re.search(r"^Selective sync 'sync_list' configured[ \t]*=[ \t]*false[ \t]*$", output, re.MULTILINE):
+        return "selective sync is enabled or its status could not be confirmed"
+    if "Sync with Microsoft OneDrive is complete" not in output:
+        return "client did not confirm a complete successful sync"
+    if force_children and "Finished processing self generated /delta JSON response from the OneDrive API" not in output:
+        return "independent /children enumeration did not complete"
+    return ""
+
+
 def perform_full_account_cleanup(
     *,
     onedrive_bin: str,
@@ -236,214 +289,168 @@ def perform_full_account_cleanup(
     config_dir: Path,
     sync_dir: Path,
     log_dir: Path,
+    expected_drive_identity: tuple[str, str],
 ) -> tuple[bool, str, list[str], dict]:
     """
-    Clean the account by:
-    1. Running a full resync to establish local state from remote
-    2. Deleting everything locally
-    3. Running a normal sync to propagate deletions online
-    4. Validating the local sync directory
-    5. Independently downloading remote state into a new, isolated verification
-       directory, and ensuring only protected seed roots remain.
+    Pull the entire dedicated test drive root into a fresh local directory,
+    remove its contents locally, propagate deletion using the same database,
+    then independently enumerate the active remote root with a fresh client.
 
-    permanent_delete=true is supplied by the caller's cleanup configuration.
-    This verifies active remote contents, not Recycle Bin contents or versions.
-
-    Returns:
-        (success, reason, artifacts, details)
+    The only exception is the existing durable shared-folder seed guard.
+    A filtered, incomplete or wrong-drive sync cannot prove an empty account.
+    This checks active content, not the Microsoft recycle bin or versions.
     """
     ensure_directory(log_dir)
-    ensure_directory(sync_dir)
+    artifacts: list[str] = []
+    details: dict = {"expected_drive_id": expected_drive_identity[0],
+                     "expected_root_id": expected_drive_identity[1],
+                     "recycle_bin_verified": False}
 
-    phase1_stdout = log_dir / "cleanup_phase1_resync_stdout.log"
-    phase1_stderr = log_dir / "cleanup_phase1_resync_stderr.log"
-    phase2_state = log_dir / "cleanup_phase2_local_purge_state.txt"
-    phase3_stdout = log_dir / "cleanup_phase3_sync_stdout.log"
-    phase3_stderr = log_dir / "cleanup_phase3_sync_stderr.log"
-    phase5_stdout = log_dir / "cleanup_phase5_remote_verify_stdout.log"
-    phase5_stderr = log_dir / "cleanup_phase5_remote_verify_stderr.log"
+    def failure(reason: str) -> tuple[bool, str, list[str], dict]:
+        return False, reason, artifacts, details
 
-    artifacts = [
-        str(phase1_stdout),
-        str(phase1_stderr),
-        str(phase2_state),
-        str(phase3_stdout),
-        str(phase3_stderr),
-        str(phase5_stdout),
-        str(phase5_stderr),
-    ]
+    def record_state(name: str, entries: list[str]) -> None:
+        path = log_dir / name
+        write_text_file(path, "\n".join(entries) + ("\n" if entries else ""))
+        artifacts.append(str(path))
 
-    # Phase 1: establish local state from remote
+    def sync_phase(name: str, command: list[str], local_root: Path,
+                   *, download_only: bool, force_children: bool = False) -> str:
+        stdout = log_dir / f"{name}_stdout.log"
+        stderr = log_dir / f"{name}_stderr.log"
+        artifacts.extend([str(stdout), str(stderr)])
+        started = time.monotonic()
+        result = run_command_logged(command, stdout_file=stdout, stderr_file=stderr, cwd=repo_root)
+        phase = {"returncode": result.returncode, "command": command_to_string(command),
+                 "duration_seconds": round(time.monotonic() - started, 3)}
+        details[name] = phase
+        problem = _cleanup_sync_problem(result, local_root, download_only=download_only,
+                                        force_children=force_children)
+        if problem:
+            return problem
+        try:
+            drive_identity = cleanup_drive_identity(_combined_output(result.stdout, result.stderr))
+        except RuntimeError as exc:
+            return str(exc)
+        phase["drive_id"], phase["root_id"] = drive_identity
+        if drive_identity != expected_drive_identity:
+            return "client resolved a different drive/root than the authenticated E2E target"
+        return ""
+
+    # This path is dedicated to this cleanup, not HOME/OneDrive or any testcase.
+    # Refuse unexpected links and stale configuration rather than risking data.
+    if sync_dir.is_symlink() or config_dir.is_symlink() or sync_dir.parent != config_dir.parent:
+        return failure("Unsafe cleanup sync/config directory")
+    if (config_dir / "sync_list").exists() or (config_dir / "items.sqlite3").exists():
+        return failure("Cleanup requires a newly bootstrapped unfiltered config and database")
+    reset_directory(sync_dir)
+
+    # Phase 1: fresh unfiltered, download-only root resync. No online writes
+    # are needed to establish the authoritative local copy and item database.
     phase1_command = [
-        onedrive_bin, "--display-running-config",
-        "--sync",
-        "--verbose",
-        "--resync",
-        "--resync-auth",
-        "--confdir",
-        str(config_dir),
+        onedrive_bin, "--display-running-config", "--sync", "--download-only",
+        "--verbose", "--resync", "--resync-auth", "--syncdir", str(sync_dir),
+        "--confdir", str(config_dir),
     ]
-    phase1 = run_command_logged(
-        phase1_command,
-        stdout_file=phase1_stdout,
-        stderr_file=phase1_stderr,
-        cwd=repo_root,
-    )
-    if phase1.returncode != 0:
-        return (
-            False,
-            f"Cleanup phase 1 failed with status {phase1.returncode}",
-            artifacts,
-            {
-                "phase1_returncode": phase1.returncode,
-                "phase1_command": command_to_string(phase1_command),
-            },
-        )
+    problem = sync_phase("cleanup_phase1_resync", phase1_command, sync_dir, download_only=True)
+    if problem:
+        return failure("Cleanup phase 1 failed: " + problem)
+    if not (config_dir / "items.sqlite3").is_file():
+        return failure("Cleanup phase 1 failed: no item database was established")
+    root_before_purge = sorted(child.name for child in sync_dir.iterdir())
+    details["root_entries_before_purge"] = root_before_purge
+    record_state("cleanup_phase1_root_inventory.txt", root_before_purge)
 
-    # Phase 2: delete local content that is safe for suite cleanup.
-    #
-    # IMPORTANT: do not delete durable shared-folder seed roots. If those
-    # directories are removed locally here, phase 3 will propagate that delete
-    # to OneDrive and destroy the online shared-folder fixture.
-    preserved_after_purge = purge_directory_contents(sync_dir)
+    # Phase 2: delete every local root entry except durable shared-folder seed
+    # roots. In particular, do not limit deletion to the current RUN_ID.
+    preserved = purge_directory_contents(sync_dir)
+    remaining_after_purge = sorted(child.name for child in sync_dir.iterdir())
+    details["preserved_after_purge"] = preserved
+    details["remaining_after_purge"] = remaining_after_purge
+    record_state("cleanup_phase2_local_purge_state.txt", remaining_after_purge)
+    if remaining_after_purge != preserved:
+        return failure("Cleanup phase 2 failed: unexpected local root entries remain")
 
-    remaining_after_purge = sorted(str(child.name) for child in sync_dir.iterdir())
-    write_text_file(
-        phase2_state,
-        "\n".join(
-            ["Preserved by suite cleanup guard:"]
-            + preserved_after_purge
-            + ["", "Remaining after purge:"]
-            + remaining_after_purge
-        )
-        + "\n",
-    )
-
-    unsafe_remaining_after_purge = [
-        name for name in remaining_after_purge
-        if not name.startswith(PROTECTED_SUITE_CLEANUP_PREFIXES)
-    ]
-    if unsafe_remaining_after_purge:
-        return (
-            False,
-            "Cleanup phase 2 failed: unsafe local sync directory entries remain after purge",
-            artifacts,
-            {
-                "remaining_after_purge": remaining_after_purge,
-                "unsafe_remaining_after_purge": unsafe_remaining_after_purge,
-                "preserved_after_purge": preserved_after_purge,
-            },
-        )
-
-    # Phase 3: propagate deletions online (intentional bulk cleanup).
+    # Phase 3: same database and same syncroot, no resync. --force authorises
+    # intentional bulk deletion. The normal bidirectional client pushes it.
     phase3_command = [
-        onedrive_bin, "--display-running-config",
-        "--sync",
-        "--force",
-        "--verbose",
-        "--confdir",
-        str(config_dir),
+        onedrive_bin, "--display-running-config", "--sync", "--force",
+        "--verbose", "--syncdir", str(sync_dir), "--confdir", str(config_dir),
     ]
-    phase3 = run_command_logged(
-        phase3_command,
-        stdout_file=phase3_stdout,
-        stderr_file=phase3_stderr,
-        cwd=repo_root,
-    )
-    if phase3.returncode != 0:
-        return (
-            False,
-            f"Cleanup phase 3 failed with status {phase3.returncode}",
-            artifacts,
-            {
-                "phase3_returncode": phase3.returncode,
-                "phase3_command": command_to_string(phase3_command),
-            },
-        )
+    problem = sync_phase("cleanup_phase3_sync", phase3_command, sync_dir, download_only=False)
+    if problem:
+        return failure("Cleanup phase 3 failed: " + problem)
 
-    # Phase 4: validate that only explicitly protected seed roots remain.
-    remaining_after_sync = sorted(str(child.name) for child in sync_dir.iterdir())
-    unsafe_remaining_after_sync = [
-        name for name in remaining_after_sync
-        if not name.startswith(PROTECTED_SUITE_CLEANUP_PREFIXES)
-    ]
-    if unsafe_remaining_after_sync:
-        return (
-            False,
-            "Cleanup phase 4 failed: unsafe local sync directory entries remain after sync",
-            artifacts,
-            {
-                "remaining_after_sync": remaining_after_sync,
-                "unsafe_remaining_after_sync": unsafe_remaining_after_sync,
-            },
-        )
+    # Phase 4: the only permitted local entries are the seed roots we retained.
+    remaining_after_sync = sorted(child.name for child in sync_dir.iterdir())
+    details["remaining_after_sync"] = remaining_after_sync
+    record_state("cleanup_phase4_local_inventory.txt", remaining_after_sync)
 
-    # Phase 5: verify the *remote* view independently. The cleanup config's
-    # database must NOT be trusted here: use a fresh config and an empty sync
-    # directory to force a new Graph traversal. Download-only cannot create
-    # remote items, so verification itself cannot pollute the test account.
-    # Authentication material must remain in the private runner work tree.
-    # log_dir lives below ci/e2e/out and is published as a CI artifact.
-    # Preserve the verifier's independent config, DB and sync directory.
+    # Always run independent verification even when the deletion pass leaves
+    # local survivors. Never use the deletion database or its delta checkpoint.
+    # /children is a fresh live traversal, independent of the original /delta.
+    # Authentication material stays under the private runner work tree.
     verify_root = config_dir.parent / f"{config_dir.name}-remote-verification"
     verify_config = verify_root / "conf"
     verify_sync_dir = verify_root / "syncroot"
-    if verify_root.exists():
-        shutil.rmtree(verify_root)
+    if verify_root.is_symlink():
+        return failure("Unsafe remote verification directory")
+    reset_directory(verify_root)
     ensure_directory(verify_config)
     ensure_directory(verify_sync_dir)
     for name in ("config", "refresh_token"):
         source = config_dir / name
         if not source.is_file():
-            return False, f"Remote verification cannot locate {name}", artifacts, {"verification_missing": name}
+            return failure(f"Remote verification cannot locate {name}")
         shutil.copy2(source, verify_config / name)
-    # A new config requires --resync; use separate state to avoid misreading
-    # the database which originally drove deletion propagation.
+    with (verify_config / "config").open("a", encoding="utf-8") as fp:
+        fp.write('\nforce_children_scan = "true"\n')
+
     phase5_command = [
-        onedrive_bin, "--display-running-config",
-        "--sync", "--download-only", "--verbose", "--resync", "--resync-auth",
-        "--syncdir", str(verify_sync_dir),
+        onedrive_bin, "--display-running-config", "--sync", "--download-only",
+        "--verbose", "--resync", "--resync-auth", "--syncdir", str(verify_sync_dir),
         "--confdir", str(verify_config),
     ]
-    phase5 = run_command_logged(
-        phase5_command,
-        stdout_file=phase5_stdout,
-        stderr_file=phase5_stderr,
-        cwd=repo_root,
-    )
-    if phase5.returncode != 0:
-        return False, f"Remote verification failed with status {phase5.returncode}", artifacts, {
-            "phase5_returncode": phase5.returncode,
-            "phase5_command": command_to_string(phase5_command),
-        }
+    problem = sync_phase("cleanup_phase5_remote_verify", phase5_command, verify_sync_dir,
+                         download_only=True, force_children=True)
+    if problem:
+        return failure("Cleanup phase 5 failed: " + problem)
     remaining_remote = sorted(child.name for child in verify_sync_dir.iterdir())
-    unsafe_remaining_remote = [
-        name for name in remaining_remote
-        if not name.startswith(PROTECTED_SUITE_CLEANUP_PREFIXES)
-    ]
-    if unsafe_remaining_remote:
-        return False, "Remote verification found undeleted content", artifacts, {
-            "remaining_remote": remaining_remote,
-            "unsafe_remaining_remote": unsafe_remaining_remote,
-        }
+    details["remaining_remote"] = remaining_remote
+    record_state("cleanup_phase5_remote_root_inventory.txt", remaining_remote)
 
-    return (
-        True,
-        "",
-        artifacts,
-        {
-            "phase1_returncode": phase1.returncode,
-            "phase3_returncode": phase3.returncode,
-            "phase5_returncode": phase5.returncode,
-            "phase1_command": command_to_string(phase1_command),
-            "phase3_command": command_to_string(phase3_command),
-            "phase5_command": command_to_string(phase5_command),
-            "preserved_after_purge": preserved_after_purge,
-            "remaining_after_sync": remaining_after_sync,
-            "remaining_remote": remaining_remote,
-            "recycle_bin_verified": False,
-        },
+    # An empty materialised tree alone is NOT proof of emptiness: the client
+    # can omit unsupported or excluded items. Reject reported omissions even
+    # when the sync process returned zero and the local tree is empty.
+    verify_output = (
+        (log_dir / "cleanup_phase5_remote_verify_stdout.log").read_text(encoding="utf-8")
+        + "\n" + (log_dir / "cleanup_phase5_remote_verify_stderr.log").read_text(encoding="utf-8")
     )
+    # The client logs each raw root /children page count BEFORE filtering or
+    # materialising any objects. Sum *all* pages. A missing count is not zero,
+    # and an unsupported item cannot disappear from this server-side count.
+    page_counts = [int(count) for count in re.findall(
+        r"^Adding (\d+) OneDrive items for processing from the OneDrive 'root' Folder[ \t]*$",
+        verify_output, re.MULTILINE)]
+    details["remote_root_page_counts"] = page_counts
+    if not page_counts:
+        return failure("Remote verification did not report a live account-root listing")
+    details["remote_root_child_count"] = sum(page_counts)
+    omissions = [line for line in verify_output.splitlines()
+                 if re.search(r"Skipping (?:file|path|item) |not supported by this client|"
+                              r"Ignoring OneDrive item|Generated reconciliation was incomplete|"
+                              r"broken online OneDrive Shared Folder link|Excluding malformed OneDrive JSON item", line, re.IGNORECASE)]
+    if omissions:
+        details["remote_verification_omissions"] = omissions
+        record_state("cleanup_phase5_remote_omissions.txt", omissions)
+        return failure("Remote verification reported skipped, unsupported or incompletely enumerated items")
+    if remaining_after_sync != preserved:
+        return failure("Cleanup phase 4 failed: unexpected local root entries remain after sync")
+    if sum(page_counts) != len(preserved) or remaining_remote != preserved:
+        return failure("Remote root listing found undeleted content or a missing protected seed root")
+
+    details["active_remote_root_verified"] = True
+    return True, "", artifacts, details
 
 
 def default_onedrive_config_dir_from_env() -> Path:

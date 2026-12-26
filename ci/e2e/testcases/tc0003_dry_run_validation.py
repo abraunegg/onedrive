@@ -60,6 +60,32 @@ class TestCase0003DryRunValidation(E2ETestCase):
         copied_refresh_token = self._bootstrap_confdir(context, seed_confdir)
         self._bootstrap_confdir(context, verify_confdir)
 
+        # Exercise dry-run downloads with an explicit remote-only control,
+        # rather than depending on unrelated TC0002 fixtures.
+        control_name = root_name + "_REMOTE_CONTROL"
+        control_root = case_work_dir / "remote-control-seed"
+        control_conf = case_work_dir / "conf-remote-control"
+        self._bootstrap_confdir(context, control_conf)
+        remote_control = {"online.txt": "online only\n",
+                          "nested/keep.md": "# remote control\n",
+                          "nested/keep.bin": "remote binary control\n"}
+        for relative, content in remote_control.items():
+            write_text_file(control_root / control_name / relative, content)
+        control_command = [
+            context.onedrive_bin, "--display-running-config", "--sync", "--verbose",
+            "--resync", "--resync-auth", "--single-directory", control_name,
+            "--syncdir", str(control_root), "--confdir", str(control_conf),
+        ]
+        control_stdout = case_log_dir / "remote_control_seed_stdout.log"
+        control_stderr = case_log_dir / "remote_control_seed_stderr.log"
+        control_result = run_command(control_command, cwd=context.repo_root)
+        write_text_file(control_stdout, control_result.stdout)
+        write_text_file(control_stderr, control_result.stderr)
+        control_artifacts = [str(control_stdout), str(control_stderr)]
+        if control_result.returncode != 0:
+            return self.fail_result(self.case_id, self.name,
+                f"Remote-only control seed failed: {control_result.returncode}", control_artifacts)
+
         before_contents = self._content_snapshot(sync_root)
         before_manifest = build_manifest(sync_root)
         before_manifest_file = state_dir / "before_manifest.txt"
@@ -109,7 +135,7 @@ class TestCase0003DryRunValidation(E2ETestCase):
             return self.fail_result(
                 self.case_id, self.name,
                 f"Dry-run failed with status {result.returncode}; independent verification skipped",
-                [str(path) for path in (stdout_file, stderr_file)],
+                [str(stdout_file), str(stderr_file), *control_artifacts],
                 {"dry_run_returncode": result.returncode},
             )
         verify_result = run_command(verify_command, cwd=context.repo_root)
@@ -135,6 +161,7 @@ class TestCase0003DryRunValidation(E2ETestCase):
             str(stderr_file),
             str(verify_stdout),
             str(verify_stderr),
+            *control_artifacts,
             str(before_manifest_file),
             str(after_manifest_file),
             str(remote_manifest_file),
@@ -146,6 +173,7 @@ class TestCase0003DryRunValidation(E2ETestCase):
             "verify_command": verify_command,
             "verify_returncode": verify_result.returncode,
             "root_name": root_name,
+            "remote_control_root": control_name,
         }
 
         if result.returncode != 0:
@@ -158,5 +186,13 @@ class TestCase0003DryRunValidation(E2ETestCase):
             return self.fail_result(self.case_id, self.name, "Local file content changed during --dry-run", artifacts, details)
         if any(entry == root_name or entry.startswith(root_name + "/") for entry in remote_manifest):
             return self.fail_result(self.case_id, self.name, f"Dry-run unexpectedly synchronised remote content: {root_name}", artifacts, details)
+
+        if (sync_root / control_name).exists():
+            return self.fail_result(self.case_id, self.name, "Dry-run downloaded remote-only control", artifacts, details)
+        for relative, content in remote_control.items():
+            remote_file = verify_root / control_name / relative
+            if not remote_file.is_file() or remote_file.read_bytes() != content.encode("utf-8"):
+                return self.fail_result(self.case_id, self.name,
+                    f"Remote-only control missing or changed: {relative}", artifacts, details)
 
         return self.pass_result(self.case_id, self.name, artifacts, details)

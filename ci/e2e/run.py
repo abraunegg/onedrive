@@ -7,13 +7,16 @@ import os
 import shutil
 import sys
 import traceback
+import time
 from pathlib import Path
 
 from framework.auth_preflight import run_auth_preflight
 from framework.context import E2EContext
 from framework.database_capture import capture_onedrive_databases
 from framework.result import TestResult
-from framework.utils import ensure_directory, perform_full_account_cleanup, write_text_file
+from framework.timing import TimingJournal
+from framework.suite_isolation import needs_checkpoint
+from framework.utils import perform_full_account_cleanup, write_text_file
 from testcases.tc0001_basic_resync import TestCase0001BasicResync
 from testcases.tc0002_sync_list_validation import TestCase0002SyncListValidation
 from testcases.tc0003_dry_run_validation import TestCase0003DryRunValidation
@@ -302,7 +305,7 @@ def main() -> int:
     parser.add_argument("--case-id", action="append", help="Run only the specified case id(s). Supports comma-separated values.")
     parser.add_argument("--scenario", action="append", help="Run only the specified scenario(s) for a case. Format: CASE:SCENARIO[,SCENARIO]")
     parser.add_argument("--debug", action="store_true", help="Rerun with debug verbosity enabled")
-    parser.add_argument("--skip-suite-cleanup", action="store_true", help="Skip initial full-account cleanup")
+    parser.add_argument("--skip-suite-cleanup", action="store_true", help="Skip both suite cleanups (only for a controlled debug rerun followed by mandatory post-debug cleanup)")
     parser.add_argument("--output-subdir", help="Write results into ci/e2e/out/<subdir>")
     parser.add_argument("--run-label", help="Logical label for this run (for metadata/logging)")
     args = parser.parse_args()
@@ -310,12 +313,26 @@ def main() -> int:
     _apply_cli_overrides(args)
     context = E2EContext.from_environment()
     context.prepare_runtime()
+    # An interrupted rerun must never leave an older completed PASS in place.
+    (context.out_dir / "results.json").unlink(missing_ok=True)
 
     selected_case_ids = sorted(context.selected_case_ids)
     cases_to_run = [testcase for testcase in build_test_suite() if context.should_run_case(testcase.case_id)]
     executed_case_ids = [testcase.case_id for testcase in cases_to_run]
 
     suite_metadata = _build_metadata(context, selected_case_ids, executed_case_ids)
+    timing = TimingJournal(context)
+    timing.begin("auth_preflight")
+    # Leave time before the GitHub six-hour job limit for final cleanup.
+    # A budget stop is a failed/incomplete suite, never a reduced PASS.
+    # The automatic debug rerun inherits the same deadline, not a new budget.
+    deadline = float(os.environ.get("E2E_TEST_DEADLINE_MONOTONIC", "0"))
+    if not deadline and os.environ.get("GITHUB_ACTIONS") == "true":
+        budget_minutes = float(os.environ.get("E2E_PRIMARY_BUDGET_MINUTES", "270"))
+        if budget_minutes <= 0:
+            raise RuntimeError("E2E_PRIMARY_BUDGET_MINUTES must be positive")
+        deadline = time.monotonic() + budget_minutes * 60
+    suite_metadata["test_deadline_monotonic"] = deadline
 
     # A misspelled case/scenario filter must fail before authentication or
     # destructive suite setup, not produce a workflow with zero executed tests.
@@ -339,6 +356,7 @@ def main() -> int:
         return 1
 
     auth_preflight_result = run_auth_preflight(context)
+    timing.finish(auth_preflight_result.status)
     if auth_preflight_result.status != "pass":
         context.log(f"Auth preflight FAILED: {auth_preflight_result.reason}")
         results = {
@@ -351,17 +369,29 @@ def main() -> int:
 
     context.log("Auth preflight completed successfully")
 
-    if not context.skip_suite_cleanup:
-        context.bootstrap_suite_cleanup_config_dir()
-        context.log("Starting suite-wide cleanup of local and remote OneDrive content")
+    expected_drive_identity = (auth_preflight_result.details["drive_id"], auth_preflight_result.details["root_id"])
 
-        cleanup_ok, cleanup_reason, cleanup_artifacts, cleanup_details = perform_full_account_cleanup(
-            onedrive_bin=context.onedrive_bin,
-            repo_root=context.repo_root,
-            config_dir=context.suite_cleanup_config_dir,
-            sync_dir=context.default_sync_dir,
-            log_dir=context.suite_cleanup_log_dir,
-        )
+    if not context.skip_suite_cleanup:
+        timing.begin("startup_cleanup")
+        context.log("Starting suite-wide cleanup of local and remote OneDrive content")
+        try:
+            context.bootstrap_suite_cleanup_config_dir()
+            cleanup_ok, cleanup_reason, cleanup_artifacts, cleanup_details = perform_full_account_cleanup(
+                onedrive_bin=context.real_onedrive_bin,
+                repo_root=context.repo_root,
+                config_dir=context.suite_cleanup_config_dir,
+                sync_dir=context.suite_cleanup_sync_dir,
+                log_dir=context.suite_cleanup_log_dir,
+                expected_drive_identity=expected_drive_identity,
+            )
+        except Exception as exc:
+            cleanup_ok, cleanup_reason = False, f"Startup cleanup exception: {exc}"
+            error_log = context.logs_dir / "startup_cleanup_exception.log"
+            write_text_file(error_log, traceback.format_exc())
+            cleanup_artifacts, cleanup_details = [str(error_log)], {}
+        suite_metadata["startup_cleanup"] = {"status": "pass" if cleanup_ok else "fail",
+                                              "details": cleanup_details, "artifacts": cleanup_artifacts}
+        timing.finish("pass" if cleanup_ok else "fail")
         if not cleanup_ok:
             context.log(f"Suite cleanup FAILED: {cleanup_reason}")
 
@@ -395,9 +425,64 @@ def main() -> int:
 
     cases = []
     failed = False
+    # Independent testcases must not repeatedly pull fixtures left by other
+    # cases. These measured hot boundaries remove the preceding group once,
+    # before the next group of unscoped/whole-root operations. TC0002,
+    # TC0012 and TC0024 leave particularly large fixture collections.
+    last_executed = None
+    suite_metadata["checkpoint_cleanups"] = []
 
     try:
         for testcase in cases_to_run:
+            if deadline and time.monotonic() >= deadline:
+                failed = True
+                reason = "E2E execution budget reached; stopping before the next case to reserve time for mandatory cleanup"
+                context.log(reason)
+                cases.append({"id": "0000", "name": "suite execution budget", "status": "fail",
+                              "reason": reason, "details": {"non_rerunnable": True}})
+                break
+            current_id = testcase.case_id
+            if not context.skip_suite_cleanup and needs_checkpoint(last_executed, current_id):
+                stage = f"checkpoint_before_tc{testcase.case_id}"
+                timing.begin(stage)
+                context.log(f"Starting verified account-root isolation: {stage}")
+                try:
+                    context.bootstrap_suite_cleanup_config_dir()
+                    ok, reason, artifacts, details = perform_full_account_cleanup(
+                        onedrive_bin=context.real_onedrive_bin,
+                        repo_root=context.repo_root,
+                        config_dir=context.suite_cleanup_config_dir,
+                        sync_dir=context.suite_cleanup_sync_dir,
+                        log_dir=context.logs_dir / stage,
+                        expected_drive_identity=expected_drive_identity,
+                    )
+                except Exception as exc:
+                    ok, reason = False, f"Checkpoint cleanup exception: {exc}"
+                    error_log = context.logs_dir / stage / "exception.log"
+                    write_text_file(error_log, traceback.format_exc())
+                    artifacts, details = [str(error_log)], {}
+                timing.finish("pass" if ok else "fail")
+                suite_metadata["checkpoint_cleanups"].append({
+                    "before_case": testcase.case_id, "status": "pass" if ok else "fail",
+                    "reason": reason, "artifacts": artifacts, "details": details,
+                })
+                if not ok:
+                    failed = True
+                    cases.append({"id": "0000", "name": stage, "status": "fail",
+                                  "reason": reason, "artifacts": artifacts,
+                                  "details": {**details, "non_rerunnable": True}})
+                    context.log(f"Account-root isolation FAILED: {reason}")
+                    break
+                context.log(f"Account-root isolation verified: {stage}")
+                if deadline and time.monotonic() >= deadline:
+                    failed = True
+                    reason = "E2E execution budget reached after checkpoint cleanup"
+                    cases.append({"id": "0000", "name": "suite execution budget", "status": "fail",
+                                  "reason": reason, "details": {"non_rerunnable": True}})
+                    context.log(reason)
+                    break
+            last_executed = current_id
+            timing.begin(f"tc{testcase.case_id}")
             context.log(f"Starting test case {testcase.case_id}: {testcase.name}")
 
             try:
@@ -465,20 +550,28 @@ def main() -> int:
                     failure_result.artifacts.extend(captured_databases)
                     failure_result.details["captured_database_files"] = captured_databases
                 cases.append(result_to_actions_case(failure_result))
+            finally:
+                timing.finish_case(cases[-1] if cases and cases[-1]["id"] == testcase.case_id else None)
 
     finally:
         # Never destroy evidence during a debug rerun. Primary suites should
         # clean after tests even if one of them throws an exception.
         if not context.skip_suite_cleanup:
+            timing.begin("final_cleanup")
             context.log("Starting end-of-suite permanent cleanup")
             try:
+                # Fresh local and DB state: do not reuse the startup inventory.
+                context.bootstrap_suite_cleanup_config_dir()
                 cleanup_ok, cleanup_reason, cleanup_artifacts, cleanup_details = perform_full_account_cleanup(
-                    onedrive_bin=context.onedrive_bin,
+                    onedrive_bin=context.real_onedrive_bin,
                     repo_root=context.repo_root,
                     config_dir=context.suite_cleanup_config_dir,
-                    sync_dir=context.default_sync_dir,
+                    sync_dir=context.suite_cleanup_sync_dir,
                     log_dir=context.logs_dir / "_suite_cleanup_final",
+                    expected_drive_identity=expected_drive_identity,
                 )
+                suite_metadata["final_cleanup"] = {"status": "pass" if cleanup_ok else "fail",
+                                                   "details": cleanup_details, "artifacts": cleanup_artifacts}
                 if not cleanup_ok:
                     failed = True
                     cases.append({
@@ -498,10 +591,13 @@ def main() -> int:
                     "reason": f"Exception during final cleanup: {exc}",
                     "artifacts": [str(error_log)],
                 })
+                suite_metadata["final_cleanup"] = {"status": "fail", "reason": str(exc)}
                 context.log(f"Final suite cleanup threw an exception: {exc}")
             finally:
                 shutil.rmtree(context.suite_cleanup_config_dir, ignore_errors=True)
+                timing.finish(suite_metadata["final_cleanup"]["status"])
 
+    suite_metadata["timing"] = timing.summary()
     results = {
         **suite_metadata,
         "cases": cases,

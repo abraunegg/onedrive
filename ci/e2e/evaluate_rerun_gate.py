@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from framework.suite_isolation import planned_checkpoints
+
 
 def _load_json(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
@@ -78,6 +80,35 @@ def _results_coverage_error(results: dict[str, Any], *, label: str) -> str | Non
         case = next(item for item in raw_cases if _case_key(item.get("id")) == auxiliary)
         if str(case.get("status", "")).lower() == "pass":
             return f"{label}: auxiliary result {auxiliary} must not be a PASS"
+    # A standard primary PASS must include positive proof from both mandatory
+    # cleanups. Auxiliary failures remain separately visible to the gate.
+    if (label == "Primary results" and
+            results.get("target") in {"personal", "business", "sharepoint"} and
+            not ({"0000", "9999"} & set(observed))):
+        for stage in ("startup_cleanup", "final_cleanup"):
+            cleanup = results.get(stage) or {}
+            if (cleanup.get("status") != "pass" or
+                    (cleanup.get("details") or {}).get("active_remote_root_verified") is not True):
+                return f"{label}: missing verified {stage}"
+        checkpoints = results.get("checkpoint_cleanups")
+        expected_checkpoints = planned_checkpoints(expected)
+        if not isinstance(checkpoints, list) or [
+            item.get("before_case") for item in checkpoints if isinstance(item, dict)
+        ] != expected_checkpoints or len(checkpoints) != len(expected_checkpoints):
+            return f"{label}: missing or unexpected account-root isolation checkpoints"
+        for checkpoint in checkpoints:
+            if (checkpoint.get("status") != "pass" or
+                    (checkpoint.get("details") or {}).get("active_remote_root_verified") is not True):
+                return f"{label}: unverified account-root isolation before {checkpoint.get('before_case')}"
+    # Shared-folder cleanup is scoped, not an empty-account check. Both
+    # primary and debug runners must prove their lifecycle cleanup succeeded.
+    if (results.get("target") in {"personal-shared-folders", "business-shared-folders"} and
+            not ({"0000", "9999"} & set(observed))):
+        for stage in ("startup_cleanup", "final_cleanup"):
+            cleanup = results.get(stage) or {}
+            if (cleanup.get("status") != "pass" or
+                    (cleanup.get("details") or {}).get("shared_fixture_cleanup_verified") is not True):
+                return f"{label}: missing verified shared-folder {stage}"
     return None
 
 
@@ -91,7 +122,7 @@ def _failed_cases(results: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
 
 def _is_non_rerunnable_failure(case: dict[str, Any]) -> bool:
     details = case.get("details") or {}
-    return _case_key(case.get("id")) == "0000" or details.get("non_rerunnable") is True
+    return _case_key(case.get("id")) in {"0000", "9999"} or details.get("non_rerunnable") is True
 
 
 def _failure_reasons(cases: dict[str, dict[str, Any]]) -> list[str]:
@@ -139,14 +170,27 @@ def main() -> int:
     debug_path = Path(args.debug_results)
     gate_path = Path(args.gate_file)
 
+    # Standard suites always require the independent post-debug cleanup
+    # evidence, even when a caller omits the optional CLI spelling.
+    try:
+        primary_for_cleanup = _load_json(primary_path)
+    except (ValueError, OSError):
+        primary_for_cleanup = None
+    standard_suite = (primary_for_cleanup or {}).get("target") in {"personal", "business", "sharepoint"}
+    shared_suite = (primary_for_cleanup or {}).get("target") in {"personal-shared-folders", "business-shared-folders"}
+    if standard_suite and not args.cleanup_results:
+        args.cleanup_results = str(primary_path.with_name("post-debug-cleanup.json"))
+
     if args.cleanup_results:
         cleanup_path = Path(args.cleanup_results)
         try:
             cleanup = _load_json(cleanup_path)
         except (ValueError, OSError) as exc:
             cleanup = {"status": "fail", "reason": f"Invalid cleanup result: {exc}"}
-        if not cleanup or cleanup.get("status") != "pass":
-            reason = (cleanup or {}).get("reason") or "Missing post-debug cleanup result"
+        if (not cleanup or cleanup.get("status") != "pass" or
+                (standard_suite and (cleanup.get("details") or {}).get("active_remote_root_verified") is not True) or
+                (shared_suite and (cleanup.get("details") or {}).get("shared_fixture_cleanup_verified") is not True)):
+            reason = (cleanup or {}).get("reason") or "Missing verified post-debug cleanup result"
             # Cleanup failure is a hard gate failure, but it must not erase the
             # primary/debug evidence needed to diagnose the underlying defects.
             try:

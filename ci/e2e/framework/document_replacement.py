@@ -24,9 +24,11 @@ from framework.document_fixture import (
 )
 from framework.manifest import build_typed_manifest, snapshot_tree
 from framework.utils import command_to_string, reset_directory, write_text_file
+from framework.timing import record_command
 
 MIB = 1024 * 1024
 DOCUMENT_BATCH_SIZE = 3
+SMALL_DOCUMENT_BATCH_SIZE = 6
 SESSION_MARKER = "Upload session URL expires at (UTC):"
 ADOPT_MARKER = "Adopted replacement upload session after 404; restarting from offset: 0"
 SCENARIO_ERRORS = (ValueError, OSError, sqlite3.Error, RuntimeError, zipfile.BadZipFile, ParseError, KeyError)
@@ -174,6 +176,7 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
             command.extend(["--resync", "--resync-auth"])
         command.extend(["--single-directory", root, "--confdir", str(conf)])
         context.log(f"Executing Test Case {case_id} {scenario_id} {label}: {command_to_string(command)}")
+        started = time.monotonic()
         try:
             result = subprocess.run(command, cwd=context.repo_root, capture_output=True,
                                     text=True, encoding="utf-8", errors="replace", timeout=timeout)
@@ -182,6 +185,7 @@ def run_document_scenario(context: E2EContext, case_id: str, scenario_id: str, k
                 return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
             result = subprocess.CompletedProcess(command, 124, decoded(exc.stdout),
                                                  decoded(exc.stderr) + f"\nPhase timed out after {timeout:g} seconds")
+        record_command(command, time.monotonic() - started, result, label=label)
         for suffix, data in (("stdout", result.stdout), ("stderr", result.stderr)):
             path = logs / f"{label}_{suffix}.log"
             write_text_file(path, data)
@@ -524,10 +528,12 @@ def document_scenario_batches(context: E2EContext, case_id: str, scenarios):
             key = (target, forced, older, scenario_id if context.debug_enabled else "")
             groups.setdefault(key, []).append((scenario_id, kind))
     for (target, forced, older, _), members in groups.items():
-        # Bound each cohort to three fixtures, retaining the existing
-        # phase timeout and metadata convergence deadline.
-        for offset in range(0, len(members), DOCUMENT_BATCH_SIZE):
-            yield target, forced, older, members[offset:offset + DOCUMENT_BATCH_SIZE]
+        # Small simple-upload fixtures can share more client initialisations.
+        # Keep the original bound for forced session, large and multifragment
+        # cohorts, so expensive transfers retain their original deadlines.
+        batch_size = SMALL_DOCUMENT_BATCH_SIZE if target == SMALL and not forced else DOCUMENT_BATCH_SIZE
+        for offset in range(0, len(members), batch_size):
+            yield target, forced, older, members[offset:offset + batch_size]
 
 
 def run_document_scenarios(context: E2EContext, case_id: str, scenarios,
@@ -603,6 +609,7 @@ def _run_document_batch(context, case_id, members, target, forced, older,
             command.extend(["--resync", "--resync-auth"])
         command.extend(["--single-directory", root, "--confdir", str(conf)])
         context.log(f"Executing Test Case {case_id} {cohort} {label}: {command_to_string(command)}")
+        started = time.monotonic()
         try:
             result = subprocess.run(command, cwd=context.repo_root, capture_output=True,
                                     text=True, encoding="utf-8", errors="replace", timeout=timeout)
@@ -611,6 +618,7 @@ def _run_document_batch(context, case_id, members, target, forced, older,
                 return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
             result = subprocess.CompletedProcess(command, 124, decoded(exc.stdout),
                                                  decoded(exc.stderr) + f"\nPhase timed out after {timeout:g} seconds")
+        record_command(command, time.monotonic() - started, result, label=label)
         for suffix, data in (("stdout", result.stdout), ("stderr", result.stderr)):
             path = logs / f"{label}_{suffix}.log"
             write_text_file(path, data)
