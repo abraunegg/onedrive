@@ -34,6 +34,25 @@ class TestCase0006DownloadOnly(E2ETestCase):
         case_work_dir = layout.work_dir; case_log_dir = layout.log_dir; state_dir = layout.state_dir
         seed_root = case_work_dir / "seedroot"; seed_conf = case_work_dir / "conf-seed"; download_root = case_work_dir / "downloadroot"; download_conf = case_work_dir / "conf-download"; root_name = f"ZZ_E2E_TC0006_{context.run_id}_{os.getpid()}"
         write_text_file(seed_root / root_name / "remote.txt", "remote\n"); write_text_file(seed_root / root_name / "subdir" / "nested.txt", "nested\n")
+        # Issue #4033: exercise both sides of the legacy .partial boundary,
+        # including UTF-8 byte lengths and names sharing a long common prefix.
+        long_name_payloads: dict[str, str] = {}
+        for byte_length in (247, 248, 251, 254, 255):
+            ascii_name = "a" * (byte_length - 4) + ".txt"
+            utf8_name = "\u00e9" * ((byte_length - 4) // 2) + "x" * ((byte_length - 4) % 2) + ".txt"
+            for name in (ascii_name, utf8_name):
+                assert len(name.encode("utf-8")) == byte_length
+                relative = f"{root_name}/{name}"
+                long_name_payloads[relative] = f"TC0006 {byte_length} bytes: {name}\n"
+
+        # Distinct names with identical leading bytes, and the same basename
+        # in another directory, must never share or overwrite a transfer.
+        sibling_name = "a" * 250 + "b.txt"
+        long_name_payloads[f"{root_name}/{sibling_name}"] = "distinct 255-byte sibling\n"
+        long_name_payloads[f"{root_name}/subdir/{sibling_name}"] = "same basename, different directory\n"
+        for relative, content in long_name_payloads.items():
+            write_text_file(seed_root / relative, content)
+
         context.bootstrap_config_dir(seed_conf); self._write_config(seed_conf / "config", seed_root)
         context.bootstrap_config_dir(download_conf); self._write_config(download_conf / "config", download_root)
         seed_stdout = case_log_dir / "seed_stdout.log"; seed_stderr = case_log_dir / "seed_stderr.log"; dl_stdout = case_log_dir / "download_stdout.log"; dl_stderr = case_log_dir / "download_stderr.log"; local_manifest_file = state_dir / "download_manifest.txt"; metadata_file = state_dir / "seed_metadata.txt"
@@ -61,10 +80,15 @@ class TestCase0006DownloadOnly(E2ETestCase):
         for relative, expected_content in (
             (f"{root_name}/remote.txt", "remote\n"),
             (f"{root_name}/subdir/nested.txt", "nested\n"),
+            *long_name_payloads.items(),
         ):
             actual_path = download_root / relative
             if not actual_path.is_file() or actual_path.read_text(encoding="utf-8") != expected_content:
                 return self.fail_result(self.case_id, self.name, f"Downloaded file content mismatch: {relative}", artifacts, details)
+        if any(Path(entry).name.endswith(".partial") for entry in local_manifest):
+            return self.fail_result(self.case_id, self.name,
+                "Download left unexpected partial staging files", artifacts, details)
+
         # Actual remote-delete control for --download-only. An online tombstone
         # is not permitted to remove the established local file when cleanup
         # was not requested, independent of --sync versus --monitor.
@@ -120,6 +144,15 @@ class TestCase0006DownloadOnly(E2ETestCase):
                 "Remote control file missing after mutator delete",
                 artifacts, details)
 
+        for relative, content in long_name_payloads.items():
+            verified = remote_verify_root / relative
+            if not verified.is_file() or verified.read_text(encoding="utf-8") != content:
+                return self.fail_result(self.case_id, self.name,
+                    f"Independent download of long filename failed: {relative}", artifacts, details)
+        if any(Path(entry).name.endswith(".partial") for entry in build_manifest(remote_verify_root)):
+            return self.fail_result(self.case_id, self.name,
+                "Independent download left unexpected partial staging files", artifacts, details)
+
         # Existing-DB download-only reconciliation must observe the remote
         # deletion but retain local content unchanged (no cleanup option).
         reconcile_command = [
@@ -155,4 +188,12 @@ class TestCase0006DownloadOnly(E2ETestCase):
             return self.fail_result(self.case_id, self.name,
                 "Untouched in-scope file was changed during download-only reconciliation",
                 artifacts, details)
+        for relative, content in long_name_payloads.items():
+            retained = download_root / relative
+            if not retained.is_file() or retained.read_text(encoding="utf-8") != content:
+                return self.fail_result(self.case_id, self.name,
+                    f"Long filename changed during reconciliation: {relative}", artifacts, details)
+        if any(Path(entry).name.endswith(".partial") for entry in build_manifest(download_root)):
+            return self.fail_result(self.case_id, self.name,
+                "Reconciliation left unexpected partial staging files", artifacts, details)
         return self.pass_result(self.case_id, self.name, artifacts, details)

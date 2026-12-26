@@ -3,6 +3,8 @@ module onedrive;
 
 // What does this module require to function?
 import core.stdc.stdlib: EXIT_SUCCESS, EXIT_FAILURE, exit;
+import core.stdc.errno : ENAMETOOLONG;
+import core.sys.posix.unistd : pathconf, _PC_NAME_MAX;
 import core.memory;
 import core.thread;
 import core.sync.mutex;
@@ -33,7 +35,7 @@ import curlEngine;
 import intune;
 import localAuth;
 
-// Downloads use a deterministic '<canonical>.partial' staging pathname. Multiple
+// Downloads use a deterministic, same-directory '.partial' staging pathname. Multiple
 // reconciliation workers can legitimately reach the download subsystem in parallel,
 // however only one download transaction may own a given canonical pathname at a time.
 // Keep that ownership enforcement here so sync.d does not need to know anything about
@@ -89,6 +91,41 @@ private void releaseDownloadPathLock(string canonicalPath, DownloadPathLockEntry
 	} finally {
 		downloadPathRegistryMutex.unlock();
 	}
+}
+
+// Return a deterministic staging path without imposing the staging suffix's byte
+// length on the canonical filename. Keep the legacy name whenever it fits so
+// existing interrupted downloads remain resumable.
+private string buildDownloadStagingPath(string filename) {
+	enum string suffix = ".partial";
+	enum string reservedPrefix = "~$";
+	string parentPath = dirName(filename);
+	string name = baseName(filename);
+
+	// Query the destination directory, not the current working directory:
+	// nested mount points can have different filename component limits.
+	auto nameLimit = pathconf(parentPath.toStringz, _PC_NAME_MAX);
+	size_t maxNameBytes = nameLimit > 0 ? cast(size_t) nameLimit : 255;
+	if (name.length + suffix.length <= maxNameBytes) {
+		return filename ~ suffix;
+	}
+
+	// '~$' is reserved by the existing Microsoft naming restrictions and is
+	// also covered by the default skip_file rules. It separates the hashed
+	// staging namespace from the legacy staging names of valid remote files.
+	// Hash the complete, unmodified UTF-8 basename, not a truncated prefix.
+	SHA256StreamHasher hasher;
+	hasher.start();
+	hasher.update(cast(const(ubyte)[]) name);
+	string digest = hasher.finishHex();
+
+	// Preserve at least 128 bits of the digest even on unusually restrictive
+	// filesystems; never substitute a collision-prone short staging name.
+	if (maxNameBytes < reservedPrefix.length + 32 + suffix.length) {
+		throw new FileException(filename, ENAMETOOLONG);
+	}
+	size_t digestLength = min(digest.length, maxNameBytes - reservedPrefix.length - suffix.length);
+	return buildPath(parentPath, reservedPrefix ~ digest[0 .. digestLength] ~ suffix);
 }
 
 // Neutral facts about a completed download staging file. onedrive.d owns the staging
@@ -2041,7 +2078,7 @@ class OneDriveApi {
 	}
 
 	// https://docs.microsoft.com/en-us/onedrive/developer/rest-api/api/driveitem_get_content
-	CurlResponse downloadById(const(char)[] driveId, const(char)[] itemId, string saveToPath, long fileSize, JSONValue onlineHash, long resumeOffset = 0, bool delegate(DownloadCommitInfo) inspectDownloadBeforeCommit = null) {
+	CurlResponse downloadById(const(char)[] driveId, const(char)[] itemId, string saveToPath, long fileSize, JSONValue onlineHash, out string promotedFromPath, long resumeOffset = 0, bool delegate(DownloadCommitInfo) inspectDownloadBeforeCommit = null) {
 		// Set this function name
 		string thisFunctionName = format("%s.%s", strip(__MODULE__) , strip(getFunctionName!({})));
 
@@ -2078,7 +2115,7 @@ class OneDriveApi {
 		const(char)[] url = driveByIdUrl ~ driveId ~ "/items/" ~ itemId ~ "/content?AVOverride=1";
 
 		// Download file using the URL created above
-		CurlResponse downloadResponse = downloadFile(driveId, itemId, url, saveToPath, fileSize, onlineHash, resumeOffset, inspectDownloadBeforeCommit);
+		CurlResponse downloadResponse = downloadFile(driveId, itemId, url, saveToPath, fileSize, onlineHash, promotedFromPath, resumeOffset, inspectDownloadBeforeCommit);
 		if (downloadResponse !is null) {
 			if (debugLogging) {
 				addLogEntry("downloadById() downloadResponse.hasStreamedQuickXorHash = " ~ to!string(downloadResponse.hasStreamedQuickXorHash), ["debug"]);
@@ -2087,8 +2124,8 @@ class OneDriveApi {
 		}
 
 		// A successful downloadById() call means the complete private staging transaction
-		// has finished and the canonical file now exists. The '.partial' pathname remains
-		// an implementation detail of onedrive.d/curlEngine.d and is never exposed here.
+		// has finished and the canonical file now exists. The actual '.partial' source
+		// is returned only for expected filesystem move bookkeeping.
 		try {
 			if ((downloadResponse !is null) && exists(saveToPath)) {
 				// Has the user disabled the setting of filesystem permissions?
@@ -2526,14 +2563,14 @@ class OneDriveApi {
 	}
 
 	// Download a file based on the URL request
-	private CurlResponse downloadFile(const(char)[] driveId, const(char)[] itemId, const(char)[] url, string filename, long fileSize, JSONValue onlineHash, long resumeOffset = 0, bool delegate(DownloadCommitInfo) inspectDownloadBeforeCommit = null, string callingFunction=__FUNCTION__, int lineno=__LINE__) {
+	private CurlResponse downloadFile(const(char)[] driveId, const(char)[] itemId, const(char)[] url, string filename, long fileSize, JSONValue onlineHash, out string promotedFromPath, long resumeOffset = 0, bool delegate(DownloadCommitInfo) inspectDownloadBeforeCommit = null, string callingFunction=__FUNCTION__, int lineno=__LINE__) {
 		// Threshold for displaying download bar
 		long thresholdFileSize = 4 * 2^^20; // 4 MiB
 
 		// To support marking of partially-downloaded files. The staging pathname and its
 		// final promotion are private to the download subsystem.
 		string originalFilename = filename;
-		string downloadFilename = filename ~ ".partial";
+		string downloadFilename = buildDownloadStagingPath(originalFilename);
 
 		// Multiple parallel workers can request the same canonical pathname. Serialize
 		// the complete transaction here so two CurlEngine instances can never open,
@@ -2986,6 +3023,8 @@ class OneDriveApi {
 		}
 
 		// Successful canonical promotion completes resumable-download state.
+		// Publish the exact move source; sync.d must not reconstruct the staging name.
+		promotedFromPath = downloadFilename;
 		safeRemove(threadResumeDownloadFilePath);
 		curlEngine.resetDownloadResumeOffset();
 

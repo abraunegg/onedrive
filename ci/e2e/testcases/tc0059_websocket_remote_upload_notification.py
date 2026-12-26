@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from pathlib import Path
 
@@ -147,6 +148,13 @@ class TestCase0059WebSocketRemoteUploadNotification(MonitorModeTestCaseBase):
         root_name = f"ZZ_E2E_TC0059_{context.run_id}_{os.getpid()}"
         baseline_relative = f"{root_name}/baseline.txt"
         uploaded_relative = f"{root_name}/websocket-remote-upload.txt"
+
+        # Issue #4033: add a maximum-length UTF-8 filename alongside the
+        # existing remote upload, using the same WebSocket reconciliation.
+        long_name = "\u00e9" * 125 + "x.txt"
+        assert len(long_name.encode("utf-8")) == 255
+        long_relative = f"{root_name}/{long_name}"
+        long_content = "TC0059 long UTF-8 filename monitor download\n"
 
         baseline_content = "TC0059 baseline created by the monitor-side initial sync\n"
         uploaded_content = (
@@ -297,6 +305,7 @@ class TestCase0059WebSocketRemoteUploadNotification(MonitorModeTestCaseBase):
             details["websocket_signal_pattern"] = self.WEBSOCKET_SIGNAL_PATTERN
 
             write_text_file(uploaded_uploader_path, uploaded_content)
+            write_text_file(uploader_root / long_relative, long_content)
             details["uploaded_uploader_path_exists_after_write"] = uploaded_uploader_path.is_file()
 
             upload_command = [
@@ -329,6 +338,7 @@ class TestCase0059WebSocketRemoteUploadNotification(MonitorModeTestCaseBase):
                     details,
                 )
 
+            download_deadline = time.monotonic() + 120
             downloaded, download_failure_reason = self._wait_for_remote_upload_download(
                 downloaded_path=uploaded_monitor_path,
                 expected_content=uploaded_content,
@@ -361,6 +371,46 @@ class TestCase0059WebSocketRemoteUploadNotification(MonitorModeTestCaseBase):
                     artifacts,
                     details,
                 )
+            long_downloaded, long_failure_reason = self._wait_for_remote_upload_download(
+                downloaded_path=monitor_root / long_relative,
+                expected_content=long_content,
+                stdout_file=monitor_stdout,
+                stderr_file=monitor_stderr,
+                app_log_dir=app_log_dir,
+                websocket_signal_count_before_upload=websocket_signal_count_before_upload,
+                timeout_seconds=max(1, int(download_deadline - time.monotonic())),
+            )
+            if not long_downloaded:
+                self._write_metadata(metadata_file, details)
+                return self.fail_result(
+                    self.case_id, self.name,
+                    f"Maximum-length UTF-8 monitor download failed: {long_failure_reason}",
+                    artifacts, details,
+                )
+
+            # Verify the real filesystem move was consumed as an expected echo.
+            # Either paired or destination-only handling is valid, but the
+            # registered source must be a representable staging pathname.
+            move_pattern = re.compile(
+                r"MONITOR EXPECTED_ECHO consume (?:destination-only )?move from=(.+?), to=\./"
+                + re.escape(long_relative) + r"(?:\s|$)"
+            )
+            move = None
+            while time.monotonic() <= download_deadline:
+                move = move_pattern.search(self._read_monitor_log_text(monitor_stdout, monitor_stderr, app_log_dir))
+                if move:
+                    break
+                time.sleep(0.25)
+            if (not move or not Path(move.group(1)).name.endswith(".partial")
+                    or len(os.fsencode(Path(move.group(1)).name)) > os.pathconf(monitor_root / root_name, "PC_NAME_MAX")
+                    or Path(move.group(1)).parent != Path(long_relative).parent):
+                self._write_metadata(metadata_file, details)
+                return self.fail_result(
+                    self.case_id, self.name,
+                    "Long-name promotion was not consumed as an expected move from a valid same-directory staging path",
+                    artifacts, details,
+                )
+            details["long_filename_expected_move_source"] = move.group(1)
         finally:
             self._shutdown_monitor_process(process, details)
 
@@ -433,6 +483,21 @@ class TestCase0059WebSocketRemoteUploadNotification(MonitorModeTestCaseBase):
                 "Monitor-side downloaded file content did not match uploaded content",
                 artifacts,
                 details,
+            )
+
+        for root in (monitor_root, verify_root):
+            target = root / long_relative
+            if not target.is_file() or target.read_text(encoding="utf-8") != long_content:
+                return self.fail_result(
+                    self.case_id, self.name,
+                    f"Maximum-length UTF-8 filename missing or content mismatch: {target}",
+                    artifacts, details,
+                )
+        if any(Path(entry).name.endswith(".partial") for entry in monitor_manifest + verify_manifest):
+            return self.fail_result(
+                self.case_id, self.name,
+                "Monitor or verification download left unexpected partial staging files",
+                artifacts, details,
             )
 
         return self.pass_result(self.case_id, self.name, artifacts, details)
