@@ -445,6 +445,7 @@ pamac
 parentid
 passoff
 pastebin
+pathconf
 pctcpu
 permessage
 pfa
