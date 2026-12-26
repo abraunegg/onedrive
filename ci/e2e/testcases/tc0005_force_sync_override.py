@@ -71,6 +71,8 @@ class TestCase0005ForceSyncOverride(E2ETestCase):
             "--sync",
             "--verbose",
             "--download-only",
+            "--single-directory",
+            blocked_dir,
             "--resync",
             "--resync-auth",
             "--syncdir",

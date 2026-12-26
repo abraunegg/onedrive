@@ -315,11 +315,9 @@ class E2EContext:
         write_text_file_append(self.master_log_file, line)
 
     @property
-    def default_sync_dir(self) -> Path:
-        home = os.environ.get("HOME", "").strip()
-        if not home:
-            raise RuntimeError("HOME is not set")
-        return Path(home) / "OneDrive"
+    def suite_cleanup_sync_dir(self) -> Path:
+        # Never use ~/OneDrive or a testcase syncroot for destructive housekeeping.
+        return self.work_root / "suite-cleanup-syncroot"
 
     @property
     def suite_cleanup_config_dir(self) -> Path:
@@ -330,8 +328,34 @@ class E2EContext:
         return self.logs_dir / "_suite_cleanup"
 
     def bootstrap_suite_cleanup_config_dir(self) -> Path:
+        # Only these dedicated account profiles may perform destructive root
+        # cleanup; shared-folder suites use persistent, externally owned data.
+        if self.e2e_target not in {"personal", "business", "sharepoint"}:
+            raise RuntimeError(f"Full-account cleanup is not permitted for {self.e2e_target}")
+        # The workflow base config provides only the target drive/application ID.
+        # Do not silently inherit a selective-sync configuration into cleanup.
+        base_config = get_optional_base_config_text()
+        for line in base_config.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key = line.partition("=")[0].strip()
+            if key not in {"drive_id", "application_id", "azure_ad_endpoint", "azure_tenant_id"}:
+                raise RuntimeError(f"Unexpected base-config option for account cleanup: {key}")
         self.prepare_minimal_config_dir(
             self.suite_cleanup_config_dir,
-            'permanent_delete = "true"\n',
+            (
+                f'sync_dir = "{self.suite_cleanup_sync_dir}"\n'
+                'skip_file = ""\n'
+                'skip_dir = ""\n'
+                'skip_dotfiles = "false"\n'
+                'skip_symlinks = "false"\n'
+                'skip_size = "0"\n'
+                'check_nosync = "false"\n'
+                'check_nomount = "false"\n'
+                'sync_business_shared_items = "false"\n'
+                'no_remote_delete = "false"\n'
+                'permanent_delete = "true"\n'
+            ),
         )
         return self.suite_cleanup_config_dir / "refresh_token"

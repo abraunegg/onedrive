@@ -5,6 +5,139 @@ This folder now supports a two-pass CI model:
 1. Run the primary E2E suite normally using `ci/e2e/run.py`
 2. Parse `results.json` and automatically rerun only failed cases/scenarios with debug enabled using `ci/e2e/rerun_failures.py`
 
+## Mandatory root cleanup (standard E2E profiles)
+
+The Personal (including 15-character drive ID), Business, Business Entra ID,
+SharePoint and SharePoint Entra ID suites require dedicated test drives/libraries.
+Startup, final and post-debug cleanup use the same destructive housekeeping:
+
+1. Bootstrap a fresh private cleanup configuration and local syncroot. Keep the
+   workflow's authentication/drive identity, but **disable all filtering**,
+   including default `skip_file` patterns such as `*.tmp` and `*.swp`.
+   No `sync_list`, single-directory scope or testcase config is used.
+2. Run a full download-only root resync and require a complete successful sync.
+   Check the effective runtime configuration and the authenticated drive/root
+   IDs before deleting anything locally.
+3. Remove every local top-level entry, including hidden files and folders, with
+   the existing exception for durable `ZZ_SHARED_SEED*` shared-folder seed
+   roots. Do not filter by test case, run ID or filename.
+4. Run normal `--sync --force` against the **same** config/database and
+   syncroot (without `--resync`) to propagate the deletions online. Permanent
+   deletion is requested where the service supports it.
+5. Independently verify using a fresh download-only client with a fresh config,
+   DB and directory and `force_children_scan = "true"`. Require the complete
+   paginated root traversal, the sum of raw root page item counts and the
+   independently materialised root names to agree with just the preserved seed
+   roots (zero items in an ordinary test drive). A filtered or incomplete
+   enumeration, skipped item, wrong drive, or unexpected survivor is a failure.
+
+Startup failure prevents tests from running. Final cleanup runs in the primary
+runner's `finally` block and has a hard failure result (TC9999) if not verified.
+A debug rerun cannot skip cleanup unless primary final cleanup was verified.
+The separate mandatory post-debug cleanup repeats the full procedure. Neither
+a previously clean DB nor a successful debug test can override cleanup failure.
+Per-phase logs, root inventory, remote page counts, identity and durations are
+recorded; authentication files remain in the private runner working tree.
+This is verification of the active drive root, not Recycle Bin content.
+
+## Runtime optimisation and verified case isolation
+
+The PR #4034 Business logs showed 2,500 download completion log entries in
+startup cleanup, 1,637 in final cleanup, and 4,968 recognisable cross-case
+fixture download entries in testcase logs. In particular TC0005 verification
+downloaded 129 files although it only checked one target. These counts are
+historical log entries (not unique transfers; dry-run diagnostics can describe
+planned transfers), not measured savings from this harness.
+
+- The same unfiltered root cleanup procedure also runs at group boundaries
+  before TC0003, TC0013, TC0024, TC0025 and TC0033 when the runner has executed
+  an earlier case and crosses that boundary. It moves required housekeeping
+  forward so later full-root operations do not repeatedly pull completed
+  fixture collections. No per-test cleanup invocation is imposed on the other
+  cases. A selected suite crosses only applicable boundaries; isolated debug
+  reruns retain the existing mandatory post-debug cleanup.
+- Each boundary uses a fresh DB and independent root proof; failure stops the
+  next case, is non-rerunnable and cannot pass the workflow. Final cleanup
+  still runs. The results gate checks every expected checkpoint.
+- TC0005's positive-only independent verifier and TC0009's setup-only seed
+  operate on their own target directories. Their subject invocations remain
+  unchanged. TC0003 retains unfiltered dry-run and verification, and now
+  seeds an explicit remote-only multi-file control so it does not depend on
+  TC0002's unrelated files to exercise download immutability. TC0009 includes
+  an explicit retained local/remote control file.
+- Compatible small, non-forced document cohorts for TC0036/TC0037 can contain
+  six fixtures rather than three: 54 extended replacement scenarios still run
+  (18 -> 16 batches), and 27 extended mtime scenarios still run (9 -> 8
+  batches). All nine extended multifragment scenarios still use three batches.
+  Large and forced-session cohorts retain their original bounds; debug
+  reruns continue to isolate a failed scenario. No document type, legacy
+  scenario, transfer size, timeout or per-fixture assertion is removed.
+- All three suites write incremental `logs/timing.jsonl` and
+  `logs/partial-results.jsonl`: per-stage/case wall time, instrumented
+  command durations, flags, attempts, transfer log counts, retry diagnostics
+  and completed case results. The final results contain a slowest-stage
+  summary. Stage time includes direct subprocess/monitor paths; command
+  detail covers the common helper and documented document-phase invocations,
+  not every direct subprocess. The partial journal never substitutes for
+  complete gate coverage. Upload of logs after a hard Actions cancellation
+  still depends on workflow/artifact execution.
+- The existing 270-minute primary admission budget remains a failed/incomplete
+  guard, not a passing truncated suite. The standard primary time target
+  remains under three hours where achievable and typical total job time under
+  four hours; these are engineering targets, not validated measurements.
+
+Offline verification: all Python sources compiled; standard, Personal shared
+and Business shared runners registered their original 95/6/10 case IDs.
+Simulated runner orchestration verified checkpoint scheduling, failure gating,
+final cleanup after failure, controlled debug handling and shared lifecycle.
+Document grouping checks retained all scenario IDs and independent debug
+selection. Live Microsoft service execution and runtime savings have **not**
+been measured in the development workspace. No source changes or CI workflow
+YAML changes are included.
+
+## Mandatory shared-folder lifecycle cleanup
+
+Both shared-folder runners perform verified cleanup at startup and in a
+`finally` block at shutdown, including targeted debug executions. A standalone
+post-debug invocation is also supported. **Never apply whole-account emptying to
+a shared-folder account**: the permanent shortcuts, source folders and direct
+shares are the fixtures being tested. The existing protected seed exception in
+standard profiles is intentional.
+
+The shared-folder cleanup scope is the existing mutation parents only. Each
+cleanup pulls those locations with a fresh download-only client, disables
+filename exclusions, confirms the recipient and owner-side database identities,
+and removes ONLY explicitly reserved test-owned directories/files:
+- Personal SFPTC0003 tracked mutation and local-stale paths;
+- Personal SFPTC0004 run-specific collision subtree;
+- Business BSFTC0003 local-stale paths;
+- Business BSFTC0006 reserved timestamp-replacement subtree;
+- Business BSFTC0008 run-specific collision subtrees on both backends.
+When disposable data is found, normal sync with the same DB propagates the
+local deletion; an independent pull must show no remaining recognised test
+data and unchanged non-test names/content and owner anchors. The Business
+BSFTC0007 directly shared DOCX is separately scanned for the deterministic
+test mutation marker and marker-bearing safeBackups; the existing recovery
+routine restores it without deleting the permanent shared DriveItem.
+No broad prefix purge or deletion of unknown/legacy shared-account data is
+allowed.
+
+Cleanup is not a test case and does not reduce the 6 Personal / 10 Business
+shared-folder cases. Setup and final cleanup failures use auxiliary IDs 0000
+and 9999, respectively, and cannot be recovered by a debug test PASS. A debug
+rerun must also record its own successful startup and final cleanup.
+
+To reduce the risk of the GitHub six-hour hard job limit preventing cleanup,
+the standard runner stops admitting new cases after a 270-minute execution
+budget measured from primary runner startup (override via
+`E2E_PRIMARY_BUDGET_MINUTES` in GitHub Actions). The same deadline is inherited
+by a targeted debug rerun. Incomplete execution fails the gate; no cases or
+scenarios are counted as passed when not executed. The allowance is a
+best-effort reserve, not a guarantee: an already-running case or a slow
+cleanup can overrun it, and forced cancellation cannot execute Python
+`finally` reliably. The workflow must still invoke the independent post-debug
+cleanup with its existing always-run step and allow sufficient job time.
+
 ## Entra ID transfer authentication profiles
 
 `e2e-business-entra.yaml` and `e2e-sharepoint-entra.yaml` run the same
