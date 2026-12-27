@@ -27,7 +27,12 @@ from framework.utils import command_to_string, reset_directory, write_text_file
 from framework.timing import record_command
 
 MIB = 1024 * 1024
-DOCUMENT_BATCH_SIZE = 3
+# Compatible scenarios retain independent per-file assertions, but sharing a
+# six-file client lifecycle avoids repeatedly downloading the same account
+# topology.  The batch contract is unchanged: every scenario still receives
+# its own fixture, upload evidence, identity check, final verification and
+# result entry.
+DOCUMENT_BATCH_SIZE = 6
 SMALL_DOCUMENT_BATCH_SIZE = 6
 SESSION_MARKER = "Upload session URL expires at (UTC):"
 ADOPT_MARKER = "Adopted replacement upload session after 404; restarting from offset: 0"

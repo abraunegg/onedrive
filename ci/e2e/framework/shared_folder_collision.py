@@ -48,6 +48,18 @@ class SharedFolderCollisionCase(E2ETestCase):
     case_dir_name: str = ""
     scenario_prefix: str = "SL"
 
+    def _independent_remote_selection(self, owned_relative: Path) -> tuple[str, ...]:
+        """Return the minimal independent snapshot needed after each scenario.
+
+        Scenario clients retain their exact sync_list contract.  This separate
+        verifier only needs the testcase-owned subtree and the immutable
+        sentinel used to prove that unrelated fixture data was not changed.
+        """
+        return (
+            "/" + owned_relative.as_posix() + "/",
+            "/" + self.preserved_file_relative.as_posix(),
+        )
+
     def _write_config(
         self, context: E2EContext, confdir: Path, sync_root: Path,
         sync_list: tuple[str, ...] | None,
@@ -399,7 +411,11 @@ class SharedFolderCollisionCase(E2ETestCase):
 
             # Fresh remote snapshot checks both content and stable online item IDs.
             remote_root, remote_conf, _ = self._fresh_client(
-                context, layout, "post-reconcile-remote-verify", share_selection, artifacts,
+                context,
+                layout,
+                "post-reconcile-remote-verify",
+                self._independent_remote_selection(owned_relative),
+                artifacts,
             )
             self._verify_files(remote_root, owned_relative, files, frozenset(files), contents,
                                "post-reconcile-remote-verify", layout.state_dir, artifacts)

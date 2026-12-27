@@ -122,6 +122,7 @@ class BusinessSharedFolderTestCase0006SharePointTimestampReplacement(E2ETestCase
         upload_only: bool = False,
         local_first: bool = False,
         debug: bool = False,
+        single_directory: Path | str | None = None,
     ) -> list[str]:
         command = [
             context.onedrive_bin,
@@ -139,6 +140,8 @@ class BusinessSharedFolderTestCase0006SharePointTimestampReplacement(E2ETestCase
             command.append("--local-first")
         if resync:
             command.extend(["--resync", "--resync-auth"])
+        if single_directory is not None:
+            command.extend(["--single-directory", str(single_directory)])
         command.extend(["--confdir", str(config_dir)])
         return command
 
@@ -275,6 +278,13 @@ class BusinessSharedFolderTestCase0006SharePointTimestampReplacement(E2ETestCase
         reset_directory(log_dir)
         self._prepare_config(context, config_dir, sync_root)
 
+        # Independent verification only needs the testcase-owned subtree.  The
+        # primary sync already proves the complete Shared Folder topology and
+        # each replacement helper owns only one path below this reserved root.
+        # Keeping the verifier scoped avoids re-downloading unrelated fixture
+        # data while retaining a fresh client/database and remote validation.
+        verify_scope = (self.FIXTURE_PARENT_RELATIVE / self.RESERVED_TEST_DIR).as_posix()
+
         result = self._run_logged(
             context,
             f"{label}_resync",
@@ -283,6 +293,7 @@ class BusinessSharedFolderTestCase0006SharePointTimestampReplacement(E2ETestCase
                 config_dir,
                 resync=True,
                 download_only=True,
+                single_directory=verify_scope,
             ),
             log_dir,
             artifacts,
