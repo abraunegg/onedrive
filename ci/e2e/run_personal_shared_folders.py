@@ -12,6 +12,8 @@ from framework.auth_preflight import run_auth_preflight
 from framework.context import E2EContext
 from framework.database_capture import capture_onedrive_databases
 from framework.result import TestResult
+from framework.timing import TimingJournal
+from framework.shared_suite_cleanup import perform_shared_suite_cleanup
 from framework.shared_folder_shortcut_cleanup import SharedFolderShortcutCleanupCase
 from framework.shared_folder_delta_identity import SharedFolderDeltaIdentityCase
 from framework.utils import write_text_file
@@ -109,7 +111,7 @@ def _build_metadata(context: E2EContext, selected_case_ids: list[str], executed_
         "run_label": context.run_label,
         "account_label": context.account_label,
         "debug_enabled": context.debug_enabled,
-        "suite_cleanup_enabled": False,
+        "suite_cleanup_enabled": True,
         "selected_case_ids": selected_case_ids,
         "executed_case_ids": executed_case_ids,
     }
@@ -126,6 +128,8 @@ def main() -> int:
     _apply_cli_overrides(args)
     context = E2EContext.from_environment()
     context.prepare_runtime()
+    # An interrupted rerun must never leave an older completed PASS in place.
+    (context.out_dir / "results.json").unlink(missing_ok=True)
 
     if context.e2e_target != "personal-shared-folders":
         raise RuntimeError(
@@ -137,6 +141,8 @@ def main() -> int:
     executed_case_ids = [testcase.case_id for testcase in cases_to_run]
 
     suite_metadata = _build_metadata(context, selected_case_ids, executed_case_ids)
+    timing = TimingJournal(context)
+    timing.begin("auth_preflight")
 
     # Never report an empty or mismatched selection as successful coverage.
     available_case_ids = {testcase.case_id for testcase in build_test_suite()}
@@ -159,6 +165,7 @@ def main() -> int:
         return 1
 
     auth_preflight_result = run_auth_preflight(context)
+    timing.finish(auth_preflight_result.status)
     if auth_preflight_result.status != "pass":
         context.log(f"Auth preflight FAILED: {auth_preflight_result.reason}")
         results = {
@@ -175,70 +182,106 @@ def main() -> int:
         f"Initialising Personal Shared Folder E2E framework for target='{context.e2e_target}', "
         f"run_id='{context.run_id}', run_label='{context.run_label}', debug_enabled={context.debug_enabled}"
     )
-    context.log("Suite-wide cleanup is intentionally disabled for Personal Shared Folder testing")
+    identity = (auth_preflight_result.details["drive_id"], auth_preflight_result.details["root_id"])
+
+    def cleanup(stage: str) -> dict:
+        context.log(f"Starting mandatory shared-folder {stage} cleanup")
+        try:
+            result = perform_shared_suite_cleanup(context, identity, stage)
+        except Exception as exc:
+            error_log = context.logs_dir / f"shared_cleanup_{stage}_exception.log"
+            write_text_file(error_log, traceback.format_exc())
+            result = {"status": "fail", "reason": str(exc), "artifacts": [str(error_log)], "details": {}}
+        context.log(f"Shared-folder {stage} cleanup: {result['status']} {result.get('reason', '')}")
+        return result
+
+    timing.begin("startup_cleanup")
+    startup = cleanup("startup")
+    timing.finish(startup["status"])
+    suite_metadata["startup_cleanup"] = startup
+    if startup["status"] != "pass":
+        write_text_file(context.out_dir / "results.json", json.dumps({
+            **suite_metadata,
+            "cases": [{"id": "0000", "name": "shared-folder startup cleanup", **startup}],
+        }, indent=2))
+        return 1
 
     cases = []
     failed = False
 
-    for testcase in cases_to_run:
-        context.log(f"Starting test case {testcase.case_id}: {testcase.name}")
-        try:
-            result = testcase.run(context)
-            if result.case_id != testcase.case_id:
-                raise RuntimeError(
-                    f"Test case returned mismatched case_id: expected '{testcase.case_id}', got '{result.case_id}'"
-                )
-            requested_scenarios = context.selected_scenarios_for_case(testcase.case_id)
-            if requested_scenarios:
-                observed_candidates = context.seen_scenario_candidates.get(testcase.case_id, set())
-                missing_scenarios = requested_scenarios - observed_candidates
-                reported_executed = result.details.get("executed_scenario_ids")
-                if isinstance(reported_executed, list):
-                    missing_scenarios |= requested_scenarios - set(reported_executed)
-                if missing_scenarios:
-                    result = TestResult.fail_result(
-                        testcase.case_id, testcase.name,
-                        "Requested E2E scenario(s) did not execute: "
-                        + ", ".join(sorted(missing_scenarios)),
-                        result.artifacts,
-                        {**result.details,
-                         "requested_scenarios": sorted(requested_scenarios),
-                         "observed_scenario_candidates": sorted(observed_candidates),
-                         "unexecuted_scenarios": sorted(missing_scenarios)},
+    try:
+        for testcase in cases_to_run:
+            timing.begin(testcase.case_id)
+            context.log(f"Starting test case {testcase.case_id}: {testcase.name}")
+            try:
+                result = testcase.run(context)
+                if result.case_id != testcase.case_id:
+                    raise RuntimeError(
+                        f"Test case returned mismatched case_id: expected '{testcase.case_id}', got '{result.case_id}'"
                     )
+                requested_scenarios = context.selected_scenarios_for_case(testcase.case_id)
+                if requested_scenarios:
+                    observed_candidates = context.seen_scenario_candidates.get(testcase.case_id, set())
+                    missing_scenarios = requested_scenarios - observed_candidates
+                    reported_executed = result.details.get("executed_scenario_ids")
+                    if isinstance(reported_executed, list):
+                        missing_scenarios |= requested_scenarios - set(reported_executed)
+                    if missing_scenarios:
+                        result = TestResult.fail_result(
+                            testcase.case_id, testcase.name,
+                            "Requested E2E scenario(s) did not execute: "
+                            + ", ".join(sorted(missing_scenarios)),
+                            result.artifacts,
+                            {**result.details,
+                             "requested_scenarios": sorted(requested_scenarios),
+                             "observed_scenario_candidates": sorted(observed_candidates),
+                             "unexecuted_scenarios": sorted(missing_scenarios)},
+                        )
 
-            cases.append(result_to_actions_case(result))
-            if result.status != "pass":
+                cases.append(result_to_actions_case(result))
+                if result.status != "pass":
+                    failed = True
+                    captured_databases = capture_onedrive_databases(context, testcase.case_id, reason="failure")
+                    if captured_databases:
+                        result.artifacts.extend(captured_databases)
+                        result.details.setdefault("captured_database_files", captured_databases)
+                        cases[-1] = result_to_actions_case(result)
+                    context.log(f"Test case {testcase.case_id} FAILED: {result.reason or 'no reason provided'}")
+                else:
+                    context.log(f"Test case {testcase.case_id} PASSED")
+            except Exception as exc:
                 failed = True
+                tb = traceback.format_exc()
+                context.log(f"Unhandled exception in test case {testcase.case_id}: {exc}")
+                context.log(tb)
+                error_log = context.logs_dir / f"{testcase.case_id}_exception.log"
+                write_text_file(error_log, tb)
+                failure_result = TestResult(
+                    case_id=testcase.case_id,
+                    name=testcase.name,
+                    status="fail",
+                    reason=f"Unhandled exception: {exc}",
+                    artifacts=[str(error_log)],
+                    details={"exception_type": type(exc).__name__},
+                )
                 captured_databases = capture_onedrive_databases(context, testcase.case_id, reason="failure")
                 if captured_databases:
-                    result.artifacts.extend(captured_databases)
-                    result.details.setdefault("captured_database_files", captured_databases)
-                    cases[-1] = result_to_actions_case(result)
-                context.log(f"Test case {testcase.case_id} FAILED: {result.reason or 'no reason provided'}")
-            else:
-                context.log(f"Test case {testcase.case_id} PASSED")
-        except Exception as exc:
+                    failure_result.artifacts.extend(captured_databases)
+                    failure_result.details["captured_database_files"] = captured_databases
+                cases.append(result_to_actions_case(failure_result))
+            finally:
+                timing.finish_case(cases[-1] if cases and cases[-1]["id"] == testcase.case_id else None)
+    finally:
+        # Run after PASS, testcase failure, exception and debug recovery alike.
+        timing.begin("final_cleanup")
+        final = cleanup("final")
+        timing.finish(final["status"])
+        suite_metadata["final_cleanup"] = final
+        if final["status"] != "pass":
             failed = True
-            tb = traceback.format_exc()
-            context.log(f"Unhandled exception in test case {testcase.case_id}: {exc}")
-            context.log(tb)
-            error_log = context.logs_dir / f"{testcase.case_id}_exception.log"
-            write_text_file(error_log, tb)
-            failure_result = TestResult(
-                case_id=testcase.case_id,
-                name=testcase.name,
-                status="fail",
-                reason=f"Unhandled exception: {exc}",
-                artifacts=[str(error_log)],
-                details={"exception_type": type(exc).__name__},
-            )
-            captured_databases = capture_onedrive_databases(context, testcase.case_id, reason="failure")
-            if captured_databases:
-                failure_result.artifacts.extend(captured_databases)
-                failure_result.details["captured_database_files"] = captured_databases
-            cases.append(result_to_actions_case(failure_result))
+            cases.append({"id": "9999", "name": "shared-folder final cleanup", **final})
 
+    suite_metadata["timing"] = timing.summary()
     results = {
         **suite_metadata,
         "cases": cases,

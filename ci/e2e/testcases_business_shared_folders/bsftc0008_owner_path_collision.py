@@ -17,6 +17,17 @@ class _BusinessSharePointCollision(SharedFolderCollisionCase):
     second_share_relative = Path("Data/BSF_MIXED_FILES")
     second_file_relative = second_share_relative / "DATASET_B/L1/L2/L3/deepfile.txt"
 
+    def _independent_remote_selection(self, owned_relative: Path) -> tuple[str, ...]:
+        # BSFTC0008 has two full-scope control scenarios, but its repeated
+        # post-mutation verifier must not pull the complete Business account.
+        # Keep only the collision subtree and immutable sentinel in that
+        # independent snapshot; the scenario clients retain their exact
+        # sync_list selections and assertions.
+        return (
+            "/" + owned_relative.as_posix() + "/",
+            "/" + self.preserved_file_relative.as_posix(),
+        )
+
 
 class _BusinessUserOwnedCollision(SharedFolderCollisionCase):
     case_id = "bsftc0008"
@@ -30,6 +41,12 @@ class _BusinessUserOwnedCollision(SharedFolderCollisionCase):
     preserved_file_relative = fixture_parent_relative / "file0.data"
     second_share_relative = Path("Data/BSF_CORE")
     second_file_relative = second_share_relative / "DATASET_B/README.txt"
+
+    def _independent_remote_selection(self, owned_relative: Path) -> tuple[str, ...]:
+        return (
+            "/" + owned_relative.as_posix() + "/",
+            "/" + self.preserved_file_relative.as_posix(),
+        )
 
 
 class BusinessSharedFolderTestCase0008OwnerPathCollision(_BusinessSharePointCollision):

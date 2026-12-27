@@ -27,11 +27,14 @@ class TestCase0009UploadOnlyNoRemoteDelete(E2ETestCase):
         case_work_dir = layout.work_dir; case_log_dir = layout.log_dir; state_dir = layout.state_dir
         sync_root = case_work_dir / "syncroot"; seed_conf = case_work_dir / "conf-seed"; upload_conf = case_work_dir / "conf-upload"; verify_root = case_work_dir / "verifyroot"; verify_conf = case_work_dir / "conf-verify"; root_name = f"ZZ_E2E_TC0009_{context.run_id}_{os.getpid()}"
         keep_file = sync_root / root_name / "keep.txt"; write_text_file(keep_file, "keep remote\n")
+        # Explicit retained local payload, independent of unrelated test fixtures.
+        retained_file = sync_root / root_name / "retained.txt"
+        write_text_file(retained_file, "retain local and remote\n")
         context.bootstrap_config_dir(seed_conf); self._write_config(seed_conf / "config")
         context.bootstrap_config_dir(upload_conf); self._write_config(upload_conf / "config")
         context.bootstrap_config_dir(verify_conf); self._write_config(verify_conf / "config")
         seed_stdout = case_log_dir / "seed_stdout.log"; seed_stderr = case_log_dir / "seed_stderr.log"; upload_stdout = case_log_dir / "upload_only_stdout.log"; upload_stderr = case_log_dir / "upload_only_stderr.log"; verify_stdout = case_log_dir / "verify_stdout.log"; verify_stderr = case_log_dir / "verify_stderr.log"; remote_manifest_file = state_dir / "remote_verify_manifest.txt"; metadata_file = state_dir / "seed_metadata.txt"
-        seed_command = [context.onedrive_bin, "--display-running-config", "--sync", "--verbose", "--resync", "--resync-auth", "--syncdir", str(sync_root), "--confdir", str(seed_conf)]
+        seed_command = [context.onedrive_bin, "--display-running-config", "--sync", "--verbose", "--resync", "--resync-auth", "--single-directory", root_name, "--syncdir", str(sync_root), "--confdir", str(seed_conf)]
         seed_result = run_command(seed_command, cwd=context.repo_root)
         write_text_file(seed_stdout, seed_result.stdout); write_text_file(seed_stderr, seed_result.stderr)
         if seed_result.returncode != 0:
@@ -79,4 +82,7 @@ class TestCase0009UploadOnlyNoRemoteDelete(E2ETestCase):
         verified_file = verify_root / f"{root_name}/keep.txt"
         if not verified_file.is_file() or verified_file.read_bytes() != "keep remote\n".encode("utf-8"):
             return self.fail_result(self.case_id, self.name, f"Verified file content mismatch: {f"{root_name}/keep.txt"}", artifacts, details)
+        for path in (retained_file, verify_root / root_name / "retained.txt"):
+            if not path.is_file() or path.read_bytes() != b"retain local and remote\n":
+                return self.fail_result(self.case_id, self.name, "Retained local/remote control changed", artifacts, details)
         return self.pass_result(self.case_id, self.name, artifacts, details)
