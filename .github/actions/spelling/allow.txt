@@ -357,6 +357,7 @@ mtimes
 mtimespec
 mtls
 mtune
+multifragment
 mydir
 mynasau
 myuser
@@ -509,6 +510,7 @@ redhat
 relocs
 relro
 repology
+rerunnable
 restic
 restorecon
 resyncs
@@ -609,6 +611,7 @@ swtime
 symcode
 syncable
 syncdir
+syncroot
 Synology
 sysconf
 sysconfdir

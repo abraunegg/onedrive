@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -61,6 +62,24 @@ def main() -> int:
 
     results = json.loads(results_path.read_text(encoding="utf-8"))
     failed_cases, scenario_filters = _extract_failed_plan(results)
+    # Do not start debug cases against a root whose mandatory primary cleanup
+    # failed, or against an incomplete primary suite. The independent post-debug
+    # cleanup step still runs and the original failure remains visible.
+    standard_suite = results.get("target") in {"personal", "business", "sharepoint"}
+    shared_suite = results.get("target") in {"personal-shared-folders", "business-shared-folders"}
+    if (standard_suite or shared_suite) and any(
+        str(case.get("id")) in {"0000", "9999"} and case.get("status") != "pass"
+        for case in results.get("cases", [])
+    ):
+        print("Not rerunning: primary suite setup, execution budget or final cleanup failed")
+        failed_cases, scenario_filters = [], {}
+    if standard_suite and args.skip_suite_cleanup and (results.get("final_cleanup") or {}).get("status") != "pass":
+        print("Not rerunning without cleanup: no verified primary final cleanup")
+        failed_cases, scenario_filters = [], {}
+    deadline = float(results.get("test_deadline_monotonic") or 0)
+    if standard_suite and deadline and time.monotonic() >= deadline:
+        print("Not rerunning: E2E execution budget reached; reserving time for post-debug cleanup")
+        failed_cases, scenario_filters = [], {}
 
     plan = {
         "source_results": str(results_path),
@@ -80,17 +99,22 @@ def main() -> int:
         return 0
 
     command = [sys.executable, args.run_script, "--debug", "--output-subdir", args.output_subdir, "--run-label", args.run_label]
-    if args.skip_suite_cleanup:
+    if args.skip_suite_cleanup and not shared_suite:
         command.append("--skip-suite-cleanup")
     command.extend(["--case-id", ",".join(failed_cases)])
 
-    for case_id, scenario_ids in scenario_filters.items():
-        command.extend(["--scenario", f"{case_id}:{','.join(scenario_ids)}"])
+    if not shared_suite:
+        for case_id, scenario_ids in scenario_filters.items():
+            command.extend(["--scenario", f"{case_id}:{','.join(scenario_ids)}"])
 
     print("Debug rerun plan written to:", plan_file)
     print("Executing:", " ".join(command))
 
     env = os.environ.copy()
+    if standard_suite and deadline:
+        env["E2E_TEST_DEADLINE_MONOTONIC"] = str(deadline)
+    if shared_suite and scenario_filters:
+        env["E2E_SELECTED_SCENARIOS_JSON"] = json.dumps(scenario_filters)
     completed = subprocess.run(command, env=env, check=False)
     return completed.returncode
 
