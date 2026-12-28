@@ -2331,12 +2331,23 @@ class OneDriveApi {
 			}
 
 			// try and update the 'refresh_token' file on disk
+			string temporaryRefreshTokenFilePath = buildPath(
+				dirName(appConfig.refreshTokenFilePath),
+				"." ~ baseName(appConfig.refreshTokenFilePath) ~ "." ~ randomUUID().toString() ~ ".tmp"
+			);
 			try {
 				if (debugLogging) {addLogEntry("Updating 'refresh_token' on disk", ["debug"]);}
-				std.file.write(appConfig.refreshTokenFilePath, refreshToken);
-				if (debugLogging) {addLogEntry("Setting file permissions for: " ~ appConfig.refreshTokenFilePath, ["debug"]);}
-				appConfig.refreshTokenFilePath.setAttributes(appConfig.returnSecureFilePermission());
+				std.file.write(temporaryRefreshTokenFilePath, "");
+				if (debugLogging) {addLogEntry("Setting file permissions for: " ~ temporaryRefreshTokenFilePath, ["debug"]);}
+				temporaryRefreshTokenFilePath.setAttributes(appConfig.returnSecureFilePermission());
+				std.file.write(temporaryRefreshTokenFilePath, refreshToken);
+				rename(temporaryRefreshTokenFilePath, appConfig.refreshTokenFilePath);
 			} catch (FileException exception) {
+				try {
+					if (exists(temporaryRefreshTokenFilePath)) remove(temporaryRefreshTokenFilePath);
+				} catch (FileException cleanupException) {
+					if (debugLogging) {addLogEntry("Unable to clean temporary refresh token file: " ~ cleanupException.msg, ["debug"]);}
+				}
 				// display the error message
 				displayFileSystemErrorMessage(exception.msg, thisFunctionName, appConfig.refreshTokenFilePath);
 				authenticationStatePersisted = false;
