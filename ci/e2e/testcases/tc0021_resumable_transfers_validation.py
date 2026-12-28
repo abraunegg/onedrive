@@ -1204,7 +1204,10 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
         self._write_config(conf_dir / "config", download_root, app_log_dir)
         self._write_config(verify_conf_dir / "config", verify_root, verify_app_log_dir)
 
-        relative_path = f"{root_name}/{scenario_id}/session-large.bin"
+        # Issue #4033: retain the existing forced-abort/resume workload,
+        # but use a valid maximum-length name requiring bounded staging.
+        filename = "r" * (255 - len("session-large.bin")) + "session-large.bin"
+        relative_path = f"{root_name}/{scenario_id}/{filename}"
         seed_file = seed_root / relative_path
         self._create_large_file(seed_file, self.LARGE_FILE_SIZE)
 
@@ -1298,7 +1301,7 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
             phase1_stdout,
             phase1_stderr,
             app_log_file,
-            "session-large.bin",
+            filename,
             self.INTERRUPT_THRESHOLD_PERCENT,
             self.TRANSFER_WAIT_TIMEOUT,
             self.PROCESS_EXIT_TIMEOUT,
@@ -1311,7 +1314,7 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
 
         phase1_completed_transfer = self._target_transfer_completed_in_phase1(
             combined_phase1_output,
-            "session-large.bin",
+            filename,
             "download",
         )
 
@@ -1323,6 +1326,32 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
             ],
         )
         self._write_resumable_state_listing(resumable_state_file, resumable_state_files)
+
+        # Inspect the actual persisted resumable state before the next client
+        # consumes it. Do not infer a staging name from the canonical filename.
+        valid_staging_state = False
+        staging_paths: set[Path] = set()
+        for state_path in set(resumable_state_files):
+            try:
+                record = json.loads(Path(state_path).read_text(encoding="utf-8"))
+                canonical = download_root / record["originalFilename"]
+                staging = download_root / record["downloadFilename"]
+                if canonical.resolve() != (download_root / relative_path).resolve():
+                    continue
+                staging_paths.add(staging)
+                offset = int(record["resumeOffset"])
+                valid_staging_state = (
+                    staging.parent.resolve() == canonical.parent.resolve()
+                    and staging.name.endswith(".partial")
+                    and len(os.fsencode(staging.name)) <= os.pathconf(staging.parent, "PC_NAME_MAX")
+                    and staging.is_file()
+                    and 0 < offset == staging.stat().st_size < self.LARGE_FILE_SIZE
+                    and not canonical.exists()
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if valid_staging_state:
+                break
 
         download_command_phase2 = [
             context.onedrive_bin,
@@ -1416,6 +1445,8 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
             "observed_max_percent": observed_max_percent,
             "phase1_transfer_completed": phase1_completed_transfer,
             "phase1_resumable_state_files": resumable_state_files,
+            "phase1_bounded_staging_state_valid": valid_staging_state,
+            "phase1_staging_paths": sorted(str(path) for path in staging_paths),
             "downloaded_file_exists_after_phase2": downloaded_file.exists(),
             "phase1_crash_marker_seen": crash_marker_seen,
             "phase1_interrupted_as_expected": interrupted_as_expected,
@@ -1489,6 +1520,13 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
                 details,
             )
 
+        if not valid_staging_state:
+            return self._scenario_fail(
+                scenario_id, description,
+                "Interrupted download did not preserve a valid bounded staging file and matching resume offset",
+                artifacts, details,
+            )
+
         if phase2_result.returncode != 0:
             return self._scenario_fail(
                 scenario_id,
@@ -1546,6 +1584,25 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
                 "Verification download did not contain the expected remote file",
                 artifacts,
                 details,
+            )
+
+        expected_hash = self._sha256_file(seed_file)
+        verification_file = verify_root / relative_path
+        if (not verification_file.is_file()
+                or self._sha256_file(downloaded_file) != expected_hash
+                or self._sha256_file(verification_file) != expected_hash):
+            return self._scenario_fail(
+                scenario_id, description,
+                "Resumed or independently downloaded long filename has incorrect content",
+                artifacts, details,
+            )
+        if (any(path.exists() for path in staging_paths)
+                or any(Path(entry).name.endswith(".partial") for entry in build_manifest(download_root))
+                or any(Path(entry).name.endswith(".partial") for entry in verify_manifest)):
+            return self._scenario_fail(
+                scenario_id, description,
+                "Successful resumed download left unexpected partial staging files",
+                artifacts, details,
             )
 
         return self._scenario_pass(scenario_id, description, artifacts, details)

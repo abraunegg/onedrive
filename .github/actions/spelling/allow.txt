@@ -395,6 +395,7 @@ mtimes
 mtimespec
 mtls
 mtune
+multifragment
 mydir
 mynasau
 myuser
@@ -495,6 +496,7 @@ outp
 overallocated
 paalkr
 pacman
+pathconf
 paddr
 pamac
 parentid
@@ -564,6 +566,7 @@ readln
 readret
 reauth
 Recvd
+rerunnable
 recvfd
 redhat
 redownloaded
@@ -680,6 +683,7 @@ swtime
 symcode
 syncable
 syncdir
+syncroot
 Synology
 sysconf
 sysconfdir

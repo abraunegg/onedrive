@@ -3127,14 +3127,14 @@ bool waitForMonitorEventsInterruptibly(Duration totalWait, bool uploadOnly, ref 
 		bool onlineSignalReceived = false;
 
 		if (uploadOnly) {
-			receiveTimeout(waitSlice, (int msg) {
-				workerStatus = msg;
+			receiveTimeout(waitSlice, (MonitorWorkerMessage msg) {
+				workerStatus = msg.status;
 				workerMessageReceived = true;
 			});
 		} else {
 			receiveTimeout(waitSlice,
-				(int msg) {
-					workerStatus = msg;
+				(MonitorWorkerMessage msg) {
+					workerStatus = msg.status;
 					workerMessageReceived = true;
 				},
 				(ulong _) {
