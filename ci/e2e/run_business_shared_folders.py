@@ -41,6 +41,9 @@ from testcases_business_shared_folders.bsftc0007_direct_shared_office_timestamp_
 from testcases_business_shared_folders.bsftc0008_owner_path_collision import (
     BusinessSharedFolderTestCase0008OwnerPathCollision,
 )
+from testcases_business_shared_folders.bsftc0011_on_demand_namespace_validation import (
+    BusinessSharedFolderTestCase0011OnDemandNamespaceValidation,
+)
 
 
 def build_test_suite() -> list:
@@ -55,6 +58,7 @@ def build_test_suite() -> list:
         BusinessSharedFolderTestCase0008OwnerPathCollision(),
         SharedFolderShortcutCleanupCase("bsftc0009"),
         SharedFolderDeltaIdentityCase("bsftc0010"),
+        BusinessSharedFolderTestCase0011OnDemandNamespaceValidation(),
     ]
 
 

@@ -30,6 +30,9 @@ from testcases_personal_shared_folders.sfptc0003_sync_list_validation import (
 from testcases_personal_shared_folders.sfptc0004_owner_path_collision import (
     SharedFolderPersonalTestCase0004OwnerPathCollision,
 )
+from testcases_personal_shared_folders.sfptc0007_on_demand_namespace_validation import (
+    SharedFolderPersonalTestCase0007OnDemandNamespaceValidation,
+)
 
 
 def build_test_suite() -> list:
@@ -40,6 +43,7 @@ def build_test_suite() -> list:
         SharedFolderPersonalTestCase0004OwnerPathCollision(),
         SharedFolderShortcutCleanupCase("sfptc0005"),
         SharedFolderDeltaIdentityCase("sfptc0006"),
+        SharedFolderPersonalTestCase0007OnDemandNamespaceValidation(),
     ]
 
 
