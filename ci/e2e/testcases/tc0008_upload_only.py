@@ -22,8 +22,15 @@ class TestCase0008UploadOnly(E2ETestCase):
     SESSION_MARKER = "Upload session URL expires at (UTC):"
     LARGE_SIZE_BYTES = 6 * 1024 * 1024
 
-    def _write_config(self, config_path: Path) -> None:
-        write_onedrive_config(config_path, '# tc0008 config\nbypass_data_preservation = "true"\n')
+    def _write_config(self, config_path: Path, sync_dir: Path) -> None:
+        # Keep sync_dir in the config, matching the established multi-phase
+        # upload tests. Passing --syncdir on every invocation changes the
+        # effective configuration and requires --resync on every invocation.
+        write_onedrive_config(
+            config_path,
+            '# tc0008 config\nbypass_data_preservation = "true"\n'
+            + f'sync_dir = "{sync_dir}"\n',
+        )
 
     @staticmethod
     def _write_large_file(path: Path, size_bytes: int) -> str:
@@ -132,9 +139,9 @@ class TestCase0008UploadOnly(E2ETestCase):
         verify_conf = work_dir / "conf-verify"
         root_name = f"ZZ_E2E_TC0008_{context.run_id}_{os.getpid()}"
         context.bootstrap_config_dir(upload_conf)
-        self._write_config(upload_conf / "config")
+        self._write_config(upload_conf / "config", upload_root)
         context.bootstrap_config_dir(verify_conf)
-        self._write_config(verify_conf / "config")
+        self._write_config(verify_conf / "config", verify_root)
 
         small_payloads = self._build_small_fixture(upload_root, root_name)
         large_relative = f"{root_name}/Large/large-session-upload.bin"
@@ -162,7 +169,7 @@ class TestCase0008UploadOnly(E2ETestCase):
             command = [context.onedrive_bin, "--display-running-config", "--sync", "--verbose", "--upload-only"]
             if resync:
                 command.extend(("--resync", "--resync-auth"))
-            command.extend(("--syncdir", str(upload_root), "--confdir", str(upload_conf)))
+            command.extend(("--confdir", str(upload_conf),))
             context.log(f"Executing Test Case {self.case_id} {phase}: {command_to_string(command)}")
             result = run_command(command, cwd=context.repo_root)
             write_text_file(stdout_file, result.stdout)
@@ -208,7 +215,7 @@ class TestCase0008UploadOnly(E2ETestCase):
         expected_manifest = build_manifest(upload_root)
         write_manifest(state_dir / "expected_local_manifest.txt", expected_manifest)
         artifacts.append(str(state_dir / "expected_local_manifest.txt"))
-        verify_command = [context.onedrive_bin, "--display-running-config", "--sync", "--verbose", "--download-only", "--resync", "--resync-auth", "--single-directory", root_name, "--syncdir", str(verify_root), "--confdir", str(verify_conf)]
+        verify_command = [context.onedrive_bin, "--display-running-config", "--sync", "--verbose", "--download-only", "--resync", "--resync-auth", "--single-directory", root_name, "--confdir", str(verify_conf)]
         context.log(f"Executing Test Case {self.case_id} verify: {command_to_string(verify_command)}")
         verify_result = run_command(verify_command, cwd=context.repo_root)
         write_text_file(verify_stdout, verify_result.stdout)

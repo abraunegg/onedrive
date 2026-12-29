@@ -47,12 +47,12 @@ class TestCase0006DownloadOnly(E2ETestCase):
                 ("ja-JP", "漢", "Japanese CJK"),
                 ("emoji", "📁", "emoji UTF-8"),
             ):
-                # OneDrive evaluates the decoded character count as well as
-                # UTF-8 bytes for an all-emoji component. Keep the emoji
-                # coverage below that service-specific edge; the 255-byte
-                # boundary remains covered by the ASCII, umlaut and CJK
-                # components, while TC0008/TC0096 cover prefixed 4-byte names.
-                if label == "emoji" and byte_length >= 254:
+                # OneDrive rejects the long all-emoji component as an
+                # incompatible/similar name, including at 247 bytes. Keep
+                # emoji compatibility coverage in the explicit pathname
+                # fixtures and use ASCII, umlaut and CJK here for the exact
+                # 247-255 byte boundary.
+                if label == "emoji":
                     continue
                 suffix = ".txt"
                 remaining = byte_length - len(suffix.encode("utf-8"))
