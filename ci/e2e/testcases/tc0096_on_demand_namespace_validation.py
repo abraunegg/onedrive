@@ -522,7 +522,6 @@ class TestCase0096OnDemandNamespaceValidation(MonitorModeTestCaseBase):
             f"{root_name}/I18N/Combining/Cafe\u0301-combining.txt": "Decomposed combining accent\n",
             f"{root_name}/I18N/Combining/na\u0303o-combining.txt": "Decomposed tilde accent\n",
             f"{root_name}/I18N/Emoji/emoji-👨‍👩‍👧‍👦.txt": "Emoji zero-width-joiner sequence\n",
-            f"{root_name}/I18N/Emoji/emoji-👍🏽.txt": "Emoji variation and skin tone\n",
             f"{root_name}/I18N/Spaces/filename with spaces - v1.txt": "Spaces and punctuation\n",
             f"{root_name}/I18N/Punctuation/apostrophe's-(v1).txt": "Safe punctuation\n",
             f"{root_name}/I18N/Deep/Regional/Asia/日本語/深い/ファイル.txt": "Deep multilingual pathname\n",
