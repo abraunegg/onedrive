@@ -405,18 +405,26 @@ class TestCase0096OnDemandNamespaceValidation(MonitorModeTestCaseBase):
 
         mount = self._mount_info(root)
         if mount is not None:
-            # A lingering mount must not be traversed by database capture or
-            # reset_directory. Record failure even if emergency cleanup works.
-            errors.append(f"{phase}: on-demand overlay remained mounted after shutdown")
             filesystem = str(mount["filesystem"])
+            cleanup_attempts: list[tuple[str, list[str]]] = []
             if filesystem == "fuse" or filesystem.startswith("fuse."):
-                command = ["fusermount3", "-u", "-z", str(root)]
+                # fusermount3 is the normal FUSE unmount path. In a privileged
+                # Docker job the mount can still be rejected by fusermount3's
+                # ownership check because the mount was created by the
+                # libfuse helper process. Fall back to the root-level util-
+                # linux unmount operation before declaring teardown failed.
+                cleanup_attempts.append(("fusermount3", ["fusermount3", "-u", "-z", str(root)]))
+                cleanup_attempts.append(("umount", ["umount", "-l", str(root)]))
+            for label, command in cleanup_attempts:
+                if self._mount_info(root) is None:
+                    break
                 context.log(f"Executing Test Case {self.case_id} failed-mount cleanup: {command_to_string(command)}")
                 cleanup = run_command(command, cwd=context.repo_root)
-                write_text_file(log_dir / f"{phase}_cleanup_stdout.log", cleanup.stdout)
-                write_text_file(log_dir / f"{phase}_cleanup_stderr.log", cleanup.stderr)
-                details[f"{phase}_cleanup_returncode"] = cleanup.returncode
+                write_text_file(log_dir / f"{phase}_{label}_cleanup_stdout.log", cleanup.stdout)
+                write_text_file(log_dir / f"{phase}_{label}_cleanup_stderr.log", cleanup.stderr)
+                details[f"{phase}_{label}_cleanup_returncode"] = cleanup.returncode
             if self._mount_info(root) is not None:
+                errors.append(f"{phase}: on-demand overlay remained mounted after shutdown")
                 errors.append(f"{phase}: failed to detach the test-owned mount")
         for _stop, thread in readers:
             thread.join(timeout=5)
