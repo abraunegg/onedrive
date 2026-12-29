@@ -36,21 +36,47 @@ class TestCase0006DownloadOnly(E2ETestCase):
         write_text_file(seed_root / root_name / "remote.txt", "remote\n"); write_text_file(seed_root / root_name / "subdir" / "nested.txt", "nested\n")
         # Issue #4033: exercise both sides of the legacy .partial boundary,
         # including UTF-8 byte lengths and names sharing a long common prefix.
+        # The L10N/I18N matrix deliberately uses 2-, 3- and 4-byte UTF-8
+        # characters at every tested component boundary.
         long_name_payloads: dict[str, str] = {}
         for byte_length in (247, 248, 251, 254, 255):
             ascii_name = "a" * (byte_length - 4) + ".txt"
-            utf8_name = "\u00e9" * ((byte_length - 4) // 2) + "x" * ((byte_length - 4) % 2) + ".txt"
-            for name in (ascii_name, utf8_name):
+            names = [("ascii", ascii_name, "ASCII")]
+            for label, unit, language in (
+                ("de-DE", "ä", "German umlaut"),
+                ("ja-JP", "漢", "Japanese CJK"),
+                ("emoji", "📁", "emoji UTF-8"),
+            ):
+                suffix = ".txt"
+                remaining = byte_length - len(suffix.encode("utf-8"))
+                repeats, padding = divmod(remaining, len(unit.encode("utf-8")))
+                name = unit * repeats + "x" * padding + suffix
                 assert len(name.encode("utf-8")) == byte_length
-                relative = f"{root_name}/{name}"
-                long_name_payloads[relative] = f"TC0006 {byte_length} bytes: {name}\n"
+                names.append((label, name, language))
+            for label, name, language in names:
+                assert len(name.encode("utf-8")) == byte_length
+                parent = "root" if label == "ascii" else f"L10N/{label}"
+                relative = f"{root_name}/{parent}/{name}"
+                long_name_payloads[relative] = f"TC0006 {language} {byte_length} bytes: {name}\n"
 
+        # Microsoft documents a 400-character decoded path limit. Keep this
+        # successful fixture below that server boundary while making the
+        # complete relative path, rather than only one component, meaningful.
+        deep_components = [f"level-{index:02d}-" + "p" * 49 for index in range(6)]
+        near_path = f"{root_name}/" + "/".join(deep_components) + "/terminal.txt"
+        near_path_sibling = f"{root_name}/" + "/".join(deep_components) + "/second.txt"
+        assert 380 <= len(near_path) < 400
+        full_path_payloads = {
+            near_path: f"TC0006 near-400-character full path ({len(near_path)} chars)\n",
+            near_path_sibling: "TC0006 second file in near-limit tree\n",
+        }
         # Distinct names with identical leading bytes, and the same basename
         # in another directory, must never share or overwrite a transfer.
         sibling_name = "a" * 250 + "b.txt"
         long_name_payloads[f"{root_name}/{sibling_name}"] = "distinct 255-byte sibling\n"
         long_name_payloads[f"{root_name}/subdir/{sibling_name}"] = "same basename, different directory\n"
-        for relative, content in long_name_payloads.items():
+        special_payloads = {**long_name_payloads, **full_path_payloads}
+        for relative, content in special_payloads.items():
             write_text_file(seed_root / relative, content)
 
         context.bootstrap_config_dir(seed_conf); self._write_config(seed_conf / "config", seed_root)
@@ -80,7 +106,7 @@ class TestCase0006DownloadOnly(E2ETestCase):
         for relative, expected_content in (
             (f"{root_name}/remote.txt", "remote\n"),
             (f"{root_name}/subdir/nested.txt", "nested\n"),
-            *long_name_payloads.items(),
+            *special_payloads.items(),
         ):
             actual_path = download_root / relative
             if not actual_path.is_file() or actual_path.read_text(encoding="utf-8") != expected_content:
@@ -144,7 +170,7 @@ class TestCase0006DownloadOnly(E2ETestCase):
                 "Remote control file missing after mutator delete",
                 artifacts, details)
 
-        for relative, content in long_name_payloads.items():
+        for relative, content in special_payloads.items():
             verified = remote_verify_root / relative
             if not verified.is_file() or verified.read_text(encoding="utf-8") != content:
                 return self.fail_result(self.case_id, self.name,
@@ -188,7 +214,7 @@ class TestCase0006DownloadOnly(E2ETestCase):
             return self.fail_result(self.case_id, self.name,
                 "Untouched in-scope file was changed during download-only reconciliation",
                 artifacts, details)
-        for relative, content in long_name_payloads.items():
+        for relative, content in special_payloads.items():
             retained = download_root / relative
             if not retained.is_file() or retained.read_text(encoding="utf-8") != content:
                 return self.fail_result(self.case_id, self.name,

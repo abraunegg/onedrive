@@ -478,18 +478,99 @@ class TestCase0096OnDemandNamespaceValidation(MonitorModeTestCaseBase):
         # 128 cloud-only names and a resident item in one directory; a later
         # upload crosses the old entry ceiling. 100 valid 251-byte names
         # exceed the old packet ceiling while staying inside local and online
-        # naming constraints. One valid 255-byte boundary name.
+        # naming constraints. Four valid 255-byte boundary names cover
+        # 1-, 2-, 3- and 4-byte UTF-8 code points.
         units = ("a", "ä", "漢", "日", "א", "Ж", "İ", "한", "ก", "📁")
         long_files = {
             self._name_at_bytes(f"{i:03d}-", units[i % len(units)], 251, ".txt"):
                 self.FIXTURE_CONTENT for i in range(100)
         }
-        long_files[self._name_at_bytes("limit-", "a", 255, ".txt")] = self.FIXTURE_CONTENT
-        if sorted(len(name.encode("utf-8")) for name in long_files) != [251] * 100 + [255]:
+        for label, unit in (("ascii", "a"), ("two-byte", "ä"), ("three-byte", "漢"), ("four-byte", "📁")):
+            long_files[self._name_at_bytes(f"limit-{label}-", unit, 255, ".txt")] = self.FIXTURE_CONTENT
+        if sorted(len(name.encode("utf-8")) for name in long_files) != [251] * 100 + [255] * 4:
             raise AssertionError("TC0096 long-filename fixtures have incorrect UTF-8 byte lengths")
+        # Explicit L10N/I18N pathname matrix. These are deliberately safe
+        # Microsoft Graph names: no server-invalid path probes, no reserved
+        # Windows names, no trailing dots/spaces and no component over 255
+        # bytes. The matrix is separate from the long-name packet-boundary
+        # fixture so failures identify pathname/language handling directly.
+        language_files = {
+            f"{root_name}/L10N/en-US/hello-world.txt": "English baseline\n",
+            f"{root_name}/L10N/de-DE/Grüße-und-Äpfel.txt": "German Latin characters\n",
+            f"{root_name}/L10N/fr-FR/éléphant-à-paris.txt": "French accented characters\n",
+            f"{root_name}/L10N/es-ES/niño-año.txt": "Spanish accented characters\n",
+            f"{root_name}/L10N/pt-BR/ação-coração.txt": "Portuguese accented characters\n",
+            f"{root_name}/L10N/pl-PL/Zażółć-gęślą-jaźń.txt": "Polish extended Latin\n",
+            f"{root_name}/L10N/cs-CZ/Příliš-žluťoučký.txt": "Czech extended Latin\n",
+            f"{root_name}/L10N/hu-HU/árvíztűrő-tükörfúrógép.txt": "Hungarian extended Latin\n",
+            f"{root_name}/L10N/ro-RO/șțăîâ-combinate.txt": "Romanian extended Latin\n",
+            f"{root_name}/L10N/tr-TR/İstanbul-ışık.txt": "Turkish dotted and dotless I\n",
+            f"{root_name}/L10N/el-GR/Καλημέρα-κόσμε.txt": "Greek pathname\n",
+            f"{root_name}/L10N/ru-RU/Привет-мир.txt": "Russian Cyrillic pathname\n",
+            f"{root_name}/L10N/uk-UA/Київ-дані.txt": "Ukrainian Cyrillic pathname\n",
+            f"{root_name}/L10N/he-IL/שלום-עולם.txt": "Hebrew right-to-left pathname\n",
+            f"{root_name}/L10N/ar-SA/مرحبا-بالعالم.txt": "Arabic right-to-left pathname\n",
+            f"{root_name}/L10N/fa-IR/فارسی-آزمایش.txt": "Persian right-to-left pathname\n",
+            f"{root_name}/L10N/hi-IN/नमस्ते-दुनिया.txt": "Devanagari pathname\n",
+            f"{root_name}/L10N/bn-BD/বাংলা-পথ.txt": "Bengali pathname\n",
+            f"{root_name}/L10N/th-TH/สวัสดี-โลก.txt": "Thai pathname\n",
+            f"{root_name}/L10N/vi-VN/Tiếng-Việt.txt": "Vietnamese combining accents\n",
+            f"{root_name}/L10N/ko-KR/안녕하세요-세계.txt": "Korean Hangul pathname\n",
+            f"{root_name}/L10N/ja-JP/こんにちは-世界.txt": "Japanese Hiragana and Kanji\n",
+            f"{root_name}/L10N/zh-CN/你好-世界.txt": "Simplified Chinese pathname\n",
+            f"{root_name}/L10N/zh-TW/繁體-中文.txt": "Traditional Chinese pathname\n",
+            f"{root_name}/I18N/Combining/Cafe\u0301-combining.txt": "Decomposed combining accent\n",
+            f"{root_name}/I18N/Combining/na\u0303o-combining.txt": "Decomposed tilde accent\n",
+            f"{root_name}/I18N/Emoji/emoji-👨‍👩‍👧‍👦.txt": "Emoji zero-width-joiner sequence\n",
+            f"{root_name}/I18N/Emoji/emoji-👍🏽.txt": "Emoji variation and skin tone\n",
+            f"{root_name}/I18N/Spaces/filename with spaces - v1.txt": "Spaces and punctuation\n",
+            f"{root_name}/I18N/Punctuation/apostrophe's-(v1).txt": "Safe punctuation\n",
+            f"{root_name}/I18N/Deep/Regional/Asia/日本語/深い/ファイル.txt": "Deep multilingual pathname\n",
+        }
+        # Complete online trees, rather than isolated language files. Each
+        # tree has multiple directories, nested descendants and multiple
+        # files so TC0096 verifies that FUSE mirrors a realistic remote
+        # hierarchy, not merely a collection of individual lookups.
+        complete_tree_files = {
+            f"{root_name}/I18N/Trees/Latin/de-DE/Projekt/README.txt": "German tree root\n",
+            f"{root_name}/I18N/Trees/Latin/de-DE/Projekt/Daten/Überblick.txt": "German tree data overview\n",
+            f"{root_name}/I18N/Trees/Latin/de-DE/Projekt/Daten/Unterordner/Änderungen.txt": "German nested change log\n",
+            f"{root_name}/I18N/Trees/Latin/de-DE/Projekt/Notizen/Größe-und-Maße.txt": "German notes\n",
+            f"{root_name}/I18N/Trees/RTL/ar-SA/مشروع/README.txt": "Arabic tree root\n",
+            f"{root_name}/I18N/Trees/RTL/ar-SA/مشروع/بيانات/ملف-01.txt": "Arabic data one\n",
+            f"{root_name}/I18N/Trees/RTL/ar-SA/مشروع/بيانات/ملف-02.txt": "Arabic data two\n",
+            f"{root_name}/I18N/Trees/RTL/ar-SA/مشروع/ملاحظات/نهائي.txt": "Arabic nested notes\n",
+            f"{root_name}/I18N/Trees/CJK/ja-JP/日本語/プロジェクト/README.txt": "Japanese tree root\n",
+            f"{root_name}/I18N/Trees/CJK/ja-JP/日本語/プロジェクト/資料/最初.txt": "Japanese first document\n",
+            f"{root_name}/I18N/Trees/CJK/ja-JP/日本語/プロジェクト/資料/二番目.txt": "Japanese second document\n",
+            f"{root_name}/I18N/Trees/CJK/ja-JP/日本語/プロジェクト/深い/ファイル/終端.txt": "Japanese deep document\n",
+            f"{root_name}/I18N/Trees/Indic/hi-IN/हिन्दी/परियोजना/README.txt": "Hindi tree root\n",
+            f"{root_name}/I18N/Trees/Indic/hi-IN/हिन्दी/परियोजना/डेटा/फाइल-01.txt": "Hindi data one\n",
+            f"{root_name}/I18N/Trees/Indic/hi-IN/हिन्दी/परियोजना/डेटा/फाइल-02.txt": "Hindi data two\n",
+            f"{root_name}/I18N/Trees/Indic/hi-IN/हिन्दी/परियोजना/नोट्स/अंतिम.txt": "Hindi nested notes\n",
+            f"{root_name}/I18N/Trees/Emoji/👨‍👩‍👧‍👦/📁/README.txt": "Emoji tree root\n",
+            f"{root_name}/I18N/Trees/Emoji/👨‍👩‍👧‍👦/📁/資料/📄-one.txt": "Emoji tree document one\n",
+            f"{root_name}/I18N/Trees/Emoji/👨‍👩‍👧‍👦/📁/資料/📄-two.txt": "Emoji tree document two\n",
+            f"{root_name}/I18N/Trees/Emoji/👨‍👩‍👧‍👦/📁/深い/終端.txt": "Emoji tree deep document\n",
+        }
+        complete_tree_roots = (
+            f"{root_name}/I18N/Trees/Latin/de-DE/Projekt",
+            f"{root_name}/I18N/Trees/RTL/ar-SA/مشروع",
+            f"{root_name}/I18N/Trees/CJK/ja-JP/日本語/プロジェクト",
+            f"{root_name}/I18N/Trees/Indic/hi-IN/हिन्दी/परियोजना",
+            f"{root_name}/I18N/Trees/Emoji/👨‍👩‍👧‍👦/📁",
+        )
+        complete_tree_file_counts = {
+            root: sum(path.startswith(root + "/") for path in complete_tree_files)
+            for root in complete_tree_roots
+        }
+        if any(count < 4 for count in complete_tree_file_counts.values()):
+            raise AssertionError(f"TC0096 complete tree fixture is incomplete: {complete_tree_file_counts}")
         initial_files = {
             **{f"{root_name}/Count/item-{i:03d}.txt": f"TC0096 entry {i}\n" for i in range(128)},
             **{f"{root_name}/Long/{name}": content for name, content in long_files.items()},
+            **language_files,
+            **complete_tree_files,
             resident: "TC0096 resident content must remain unchanged\n",
             modify: "TC0096 before\n", deleted: "TC0096 delete this file\n",
             old_rename: "TC0096 rename this file\n", old_move: "TC0096 move this file\n",
@@ -514,7 +595,13 @@ class TestCase0096OnDemandNamespaceValidation(MonitorModeTestCaseBase):
             "root_name": root_name, "initial_cloud_only_files": len(initial_files) - 1,
             "final_cloud_only_files": len(final_files) - 1, "initial_count_directory_cloud_only": 128,
             "final_count_directory_cloud_only": 129, "long_names_251_bytes": 100,
-            "filename_boundary_bytes": 255, "monitor_interval": self.MONITOR_INTERVAL,
+            "filename_boundary_bytes": 255, "filename_boundary_variants": 4,
+            "monitor_interval": self.MONITOR_INTERVAL,
+            "l10n_i18n_pathname_files": len(language_files),
+            "l10n_i18n_pathname_matrix": "locale-labelled Unicode, RTL, combining, emoji, spaces, punctuation and deep paths",
+            "complete_i18n_tree_files": len(complete_tree_files),
+            "complete_i18n_tree_roots": list(complete_tree_roots),
+            "complete_i18n_tree_file_counts": complete_tree_file_counts,
             "subscriber_scope": f"/{root_name}", "subscriber_restart_resync": False,
         }
         artifacts = [str(p) for p in (log_dir, state_dir, metadata_file)]
