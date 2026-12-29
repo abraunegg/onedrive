@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: fedora:latest
-      options: --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+      options: --privileged --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
     environment:
       name: e2e-business
       deployment: false
