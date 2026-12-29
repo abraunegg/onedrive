@@ -7,8 +7,10 @@ import core.stdc.errno : ENAMETOOLONG;
 import core.sys.posix.unistd : pathconf, _PC_NAME_MAX;
 import core.memory;
 import core.thread;
+import core.time;
 import core.sync.mutex;
 import std.stdio;
+import std.process;
 import std.string;
 import std.utf;
 import std.file;
@@ -588,11 +590,11 @@ class OneDriveApi {
 		}
 
 		// Has the application been authenticated?
-		// How do we authenticate - standard method or via Intune?
-		if (appConfig.getValueBool("use_intune_sso")) {
-			// Authenticate via Intune
+		// How do we authenticate - provided auth command, standard method or via Intune?
+		if (appConfig.getValueBool("use_intune_sso") || !appConfig.getValueString("auth_token_command").empty) {
+			// Authenticate via Intune or auth command
 			if (appConfig.accessToken.empty) {
-				// No authentication via intune yet
+				// No authentication via intune or auth command yet
 				authorised = authorise();
 			} else {
 				// We are already authenticated
@@ -696,7 +698,7 @@ class OneDriveApi {
 		return null;
 	}
 
-	// Authenticate this client against Microsoft OneDrive API using one of the 3 authentication methods this client supports
+	// Authenticate this client against Microsoft OneDrive API using one of the 4 authentication methods this client supports
 	bool authorise() {
 		// Set this function name
 		string thisFunctionName = format("%s.%s", strip(__MODULE__) , strip(getFunctionName!({})));
@@ -813,6 +815,9 @@ class OneDriveApi {
 					return false;
 				}
 			}
+		} else if (!appConfig.getValueString("auth_token_command").empty) {
+			// Has the client been configured to authenticate by running an arbitrary command
+			return runAuthTokenCommand();
 		} else {
 			// There are 2 options here for normal authentication flow
 			// 1. Use OAuth2 Device Authorisation Flow
@@ -2392,6 +2397,11 @@ class OneDriveApi {
 				// Not a valid JSON response
 				addLogEntry("Invalid broker JSON response when attempting access token renewal");
 			}
+		} else if (!appConfig.getValueString("auth_token_command").empty) {
+			if (!runAuthTokenCommand()) {
+				addLogEntry("ERROR: Failed to generate a new access token using 'auth_token_command'");
+				forceExit();
+			}
 		} else {
 			// Normal authentication method
 			auto postData = appender!(string)();
@@ -2411,6 +2421,133 @@ class OneDriveApi {
 		} else {
 			if (debugLogging) {addLogEntry("Microsoft OneDrive OAuth2 Access Token Valid Until (Local): " ~ to!string(appConfig.accessTokenExpiration), ["debug"]);}
 		}
+	}
+
+	// Obtain an access token by running the configured 'auth_token_command'
+	// The command must print a JSON object containing 'access_token' and either 'expires_in' or 'expires_at' to stdout
+	private bool runAuthTokenCommand() {
+		// The command must complete within this time, otherwise it is terminated
+		Duration commandTimeout = dur!"seconds"(30);
+		// The command may include arguments, so split these out and expand any '~' in the executable path
+		string[] commandArguments = appConfig.getValueString("auth_token_command").split();
+		commandArguments[0] = expandTilde(commandArguments[0]);
+
+		// Start the command, capturing stdout and stderr
+		ProcessPipes commandPipes;
+		try {
+			commandPipes = pipeProcess(commandArguments, Redirect.stdin | Redirect.stdout | Redirect.stderr);
+		} catch (ProcessException exception) {
+			addLogEntry("ERROR: 'auth_token_command' could not be started: " ~ exception.msg);
+			return false;
+		}
+		// The command is not interactive, so close stdin immediately
+		commandPipes.stdin.close();
+
+		// Wait for the command to exit, terminating it if the timeout is reached
+		auto commandDeadline = MonoTime.currTime + commandTimeout;
+		auto commandStatus = tryWait(commandPipes.pid);
+		while (!commandStatus.terminated) {
+			if (MonoTime.currTime >= commandDeadline) {
+				// Timeout reached - terminate the command
+				kill(commandPipes.pid);
+				wait(commandPipes.pid);
+				addLogEntry("ERROR: 'auth_token_command' timed out after " ~ to!string(commandTimeout));
+				return false;
+			}
+			Thread.sleep(dur!"msecs"(50));
+			commandStatus = tryWait(commandPipes.pid);
+		}
+
+		// Read the command output
+		string stdoutText = readAllFromFile(commandPipes.stdout);
+		string stderrText = strip(readAllFromFile(commandPipes.stderr));
+
+		// The command must exit successfully and produce output
+		if (commandStatus.status != 0) {
+			addLogEntry(format("ERROR: 'auth_token_command' exited with code %d: %s", commandStatus.status, stderrText));
+			return false;
+		} else if (stdoutText.empty) {
+			addLogEntry("ERROR: 'auth_token_command' ran successfully but produced no output: " ~ appConfig.getValueString("auth_token_command"));
+			return false;
+		}
+
+		// Parse and validate the command output
+		try {
+			JSONValue commandResponse = parseJSON(stdoutText);
+			if (commandResponse.type != JSONType.object) {
+				addLogEntry("ERROR: 'auth_token_command' output is not a JSON object");
+				return false;
+			}
+
+			// Never log the JSON itself as it contains the access token
+			auto accessTokenValue = "access_token" in commandResponse;
+			if (accessTokenValue is null || accessTokenValue.type != JSONType.string || strip(accessTokenValue.str).empty) {
+				addLogEntry("ERROR: 'auth_token_command' output has a missing or empty access_token");
+				return false;
+			}
+
+			// Calculate when the access token expires
+			SysTime expiryTime;
+			if (auto expiresInValue = "expires_in" in commandResponse) {
+				// 'expires_in' must be an integer number of seconds from now
+				if (expiresInValue.type != JSONType.integer && expiresInValue.type != JSONType.uinteger) {
+					addLogEntry("ERROR: 'auth_token_command' output has an invalid expires_in value: " ~ expiresInValue.toString());
+					logAuthTokenExpiryFormats();
+					return false;
+				}
+				expiryTime = Clock.currTime(UTC()) + dur!"seconds"(expiresInValue.get!long);
+			} else if (auto expiresAtValue = "expires_at" in commandResponse) {
+				// 'expires_at' must be an ISO 8601 string or an integer number of Unix epoch seconds
+				try {
+					if (expiresAtValue.type == JSONType.string) {
+						// ISO 8601 string
+						expiryTime = SysTime.fromISOExtString(expiresAtValue.str);
+					} else if (expiresAtValue.type == JSONType.integer || expiresAtValue.type == JSONType.uinteger) {
+						// Unix epoch seconds
+						expiryTime = SysTime.fromUnixTime(expiresAtValue.get!long, UTC());
+					} else {
+						// Any other JSON type is not supported
+						throw new DateTimeException("unsupported JSON type");
+					}
+				} catch (DateTimeException exception) {
+					addLogEntry("ERROR: 'auth_token_command' output has an invalid expires_at value: " ~ expiresAtValue.toString());
+					logAuthTokenExpiryFormats();
+					return false;
+				}
+			} else {
+				// No expiry was provided
+				addLogEntry("ERROR: 'auth_token_command' output has no expires_in or expires_at");
+				logAuthTokenExpiryFormats();
+				return false;
+			}
+
+			// Store in appConfig (to match standard flow)
+			appConfig.accessTokenExpiration = expiryTime;
+			appConfig.accessToken = "bearer " ~ strip(accessTokenValue.str);
+			addLogEntry("Access token from 'auth_token_command' expires at: " ~ to!string(expiryTime.toLocalTime()), ["verbose"]);
+			return true;
+		} catch (Exception exception) {
+			// JSONException or DateTimeException
+			addLogEntry("ERROR: 'auth_token_command' output could not be parsed: " ~ exception.msg);
+			return false;
+		}
+	}
+
+	// Log the accepted expiry formats for 'auth_token_command' output so that the user can correct their command
+	private void logAuthTokenExpiryFormats() {
+		addLogEntry("Accepted expiry formats in 'auth_token_command' output (one is required):");
+		addLogEntry("  \"expires_in\": 3599                    - integer seconds from now");
+		addLogEntry("  \"expires_at\": \"2026-12-26T14:00:00Z\"  - ISO 8601 string");
+		addLogEntry("  \"expires_at\": 1798293600              - integer Unix epoch seconds");
+	}
+
+	// Read all data from the provided file until EOF
+	private string readAllFromFile(File inputFile) {
+		string fileContents;
+		foreach (chunk; inputFile.byChunk(4096)) {
+			fileContents ~= cast(const(char)[]) chunk;
+		}
+		return fileContents;
 	}
 
 	private string getAccessToken() {

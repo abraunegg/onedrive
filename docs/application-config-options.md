@@ -6,6 +6,7 @@ Before reading this document, please ensure you are running application version 
 
 - [Configuration File Options](#configuration-file-options)
   - [application_id](#application_id)
+  - [auth_token_command](#auth_token_command)
   - [azure_ad_endpoint](#azure_ad_endpoint)
   - [azure_tenant_id](#azure_tenant_id)
   - [bypass_data_preservation](#bypass_data_preservation)
@@ -129,6 +130,20 @@ _**Value Type:**_ String
 _**Default Value:**_ d50ca740-c83f-4d1b-b616-12c519384f0c
 
 _**Config Example:**_ `application_id = "d50ca740-c83f-4d1b-b616-12c519384f0c"`
+
+### auth_token_command
+_**Description:**_ This config option specifies an external command that the client runs to obtain an access token, instead of authenticating itself. The command may include arguments and must print a JSON object containing `access_token` and either `expires_in` (seconds) or `expires_at` (ISO 8601 string or Unix epoch seconds) to stdout. The command is run again when the access token expires and must complete within 30 seconds. This option cannot be used together with `use_device_auth` or `use_intune_sso`.
+
+_**Value Type:**_ String
+
+_**Default Value:**_ *Empty* - not required for normal operation
+
+_**Config Example:**_ `auth_token_command = "~/bin/get-onedrive-token --tenant example"`
+
+_**CLI Option Use:**_ *None - this is a config file option only*
+
+> [!NOTE]
+> Refer to the [application usage documentation](usage.md#authentication-via-an-external-token-command) for the expected output format.
 
 ### azure_ad_endpoint
 _**Description:**_ This is the config option to change the Microsoft Azure Authentication Endpoint that the client uses to conform with data and security requirements that requires data to reside within the geographic borders of that country.

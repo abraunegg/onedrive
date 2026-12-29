@@ -403,6 +403,7 @@ This client supports the following methods to authenticate the application with 
 * Supports interactive browser-based authentication using OAuth2 and a redirect URI
 * Supports seamless Single Sign-On (SSO) for Microsoft Entra ID accounts via a compatible Microsoft Identity Broker D-Bus interface, including Microsoft Intune and Himmelblau
 * Supports OAuth2 Device Authorisation Flow for Microsoft Entra ID accounts
+* Supports obtaining an access token from an external command
 
 #### Interactive Authentication using OAuth2 and a redirect URI
 When you run the application for the first time, the recommended authentication method is interactive browser-based OAuth2 authentication. The application will direct you to the Microsoft login page, where you sign in with your Microsoft Account and grant the application permission to access your files.
@@ -750,6 +751,20 @@ You will have ~15 minutes before the code expires.
 >
 > **Further Reading:**  
 > [Microsoft Documentation — OAuth 2.0 device authorisation grant](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code)
+
+#### Authentication via an external token command
+To use this method of authentication, you must add the following configuration to your 'config' file:
+```
+auth_token_command = "/path/to/command --optional-arguments"
+```
+The command must be executable by the user running the client. It must print a JSON object to stdout and exit with code 0 within 30 seconds:
+```
+{"access_token": "eyJ0eXAiOi...", "expires_in": 3599}
+```
+Instead of `expires_in`, `expires_at` may be given as an ISO 8601 string (e.g. `"2026-12-26T14:00:00Z"`) or as Unix epoch seconds. The command is run again whenever the access token expires. Do not enable `use_device_auth` or `use_intune_sso` at the same time, and do not use `--auth-files` or `--auth-response`.
+
+> [!IMPORTANT]
+> The access token must be valid for Microsoft Graph and include the scopes required by this client. How the command obtains the token is beyond the scope of this documentation.
 
 ### Display Your Applicable Runtime Configuration
 To verify the configuration that the application will use, use the following command:
