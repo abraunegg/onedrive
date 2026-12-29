@@ -19,7 +19,7 @@ import std.format;
 import std.ascii;
 import std.datetime;
 import std.exception;
-import core.sys.posix.unistd : geteuid, getuid;
+import core.sys.posix.unistd : geteuid, getuid, access, X_OK;
 import core.time : MonoTime;
 import std.process : spawnProcess, wait;
 
@@ -286,6 +286,7 @@ class ApplicationConfig {
 	private bool configFileSkipFileReadIn = false; // If we actually read in something from 'config' file, this gets set to true
 	private string configFileSkipDir = ""; // Default here is no directories are skipped
 	private string configFileDriveId = ""; // Default here is that no drive id is specified
+	private string configFileAuthTokenCommand = ""; // Default here is that no auth token command is specified
 	private bool configFileCheckNoSync = false;
 	private bool configFileSkipDotfiles = false;
 	private bool configFileSkipSymbolicLinks = false;
@@ -331,6 +332,8 @@ class ApplicationConfig {
 		stringValues["user_agent"] = defaultUserAgent;
 		// - The 'drive_id' is used when we specify a specific OneDrive ID when attempting to sync Shared Folders and SharePoint items
 		stringValues["drive_id"] = "";
+		// - An 'auth_token_command' can be used when we specify a generic executable that returns an auth token via stdout
+		stringValues["auth_token_command"] = "";
 		// Support National Azure AD endpoints as per https://docs.microsoft.com/en-us/graph/deployments
 		// By default, if empty, use standard Azure AD URL's
 		// Will support the following options:
@@ -1149,6 +1152,17 @@ class ApplicationConfig {
 						if (debugLogging) {addLogEntry("application_id in config file cannot be empty - using default application_id", ["debug"]);}
 						setValueString("application_id", defaultApplicationId);
 					}
+				} else if (key == "auth_token_command") {
+					string tempAuthTokenCommand = strip(value);
+					if (tempAuthTokenCommand.empty) {
+						addLogEntry();
+						addLogEntry("Invalid value for key in config file: " ~ key);
+						if (debugLogging) {addLogEntry("auth_token_command in config file cannot be empty - this is a fatal error and must be corrected by removing this entry from your config file.", ["debug"]);}
+						addLogEntry();
+						forceExit();
+					} else {
+						configFileAuthTokenCommand = tempAuthTokenCommand;
+					}
 				} else if (key == "drive_id") {
 					string tempDriveId = strip(value);
 					if (tempDriveId.empty) {
@@ -1804,6 +1818,7 @@ class ApplicationConfig {
 		addLogEntry("Config option 'sync_dir'                      = " ~ getValueString("sync_dir"));
 		
 		// authentication
+		addLogEntry("Config option 'auth_token_command'            = " ~ getValueString("auth_token_command"));
 		addLogEntry("Config option 'use_intune_sso'                = " ~ to!string(getValueBool("use_intune_sso")));
 		addLogEntry("Config option 'use_device_auth'               = " ~ to!string(getValueBool("use_device_auth")));
 				
@@ -2734,10 +2749,35 @@ class ApplicationConfig {
 			}
 		}
 		
-		// 'use_intune_sso' and 'use_device_auth' cannot be used together
-		if ((getValueBool("use_intune_sso")) && (getValueBool("use_device_auth"))) {
-			addLogEntry("ERROR: 'use_intune_sso' and 'use_device_auth' cannot be used together");
+		// 'auth_token_command', 'use_intune_sso' and 'use_device_auth' are mutually exclusive
+		if ([!getValueString("auth_token_command").empty, getValueBool("use_intune_sso"), getValueBool("use_device_auth")].count(true) > 1) {
+			addLogEntry("ERROR: 'auth_token_command', 'use_intune_sso' and 'use_device_auth' are mutually exclusive; they cannot be used together");
 			operationalConflictDetected = true;
+		}
+		
+		// --auth-files and --auth-response cannot be used with 'auth_token_command'
+		if (!getValueString("auth_token_command").empty && (!getValueString("auth_files").empty || !getValueString("auth_response").empty)) {
+			addLogEntry("ERROR: --auth-files and --auth-response cannot be used with 'auth_token_command'");
+			operationalConflictDetected = true;
+		}
+		
+		// 'auth_token_command' must point to an executable file
+		if (!getValueString("auth_token_command").empty) {
+			string[] parts = getValueString("auth_token_command").split();
+			if (parts.length == 0) {
+				addLogEntry("ERROR: 'auth_token_command' is blank");
+				operationalConflictDetected = true;
+			} else {
+				// Auth token command may include parameters so isolate file name
+				string authTokenCommandFilename = expandTilde(parts[0]);
+				if (!exists(authTokenCommandFilename) || !isFile(authTokenCommandFilename)) {
+					addLogEntry("ERROR: provided 'auth_token_command' does not exist or is not a file: " ~ authTokenCommandFilename);
+					operationalConflictDetected = true;
+				} else if (access(toStringz(authTokenCommandFilename), X_OK) != 0) {
+					addLogEntry("ERROR: provided 'auth_token_command' is not a file executable by this user: " ~ authTokenCommandFilename);
+					operationalConflictDetected = true;
+				}
+			}
 		}
 		
 		// --force and --resync cannot be used together as --resync blows away the database, thus there is no way to calculate large local deletes
