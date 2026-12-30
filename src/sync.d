@@ -3214,10 +3214,6 @@ class SyncEngine {
 			string thisItemDriveId = onedriveJSONItem["parentReference"]["driveId"].str;
 			string thisItemParentId = onedriveJSONItem["parentReference"]["id"].str;
 
-			if (appConfig.getValueBool("on_demand") && (isItemRemote(onedriveJSONItem) || thisItemDriveId != appConfig.defaultDriveId)) {
-				continue;
-			}
-
 			// Create an empty item struct for an existing DB item
 			Item existingDatabaseItem;
 
@@ -4080,13 +4076,10 @@ class SyncEngine {
 		// - Is not currently cached in the local database
 		// As such, we should not be doing any other checks here to determine if the JSON item is wanted .. it is
 
-		// For the read-only preview, only a positively absent ordinary file may
-		// become cloud-only. Existing local content uses normal preservation.
+		// For the read-only preview, only a positively absent file may become
+		// cloud-only. Shared-folder shortcuts and directory records must still be
+		// processed so their namespace entries and descendants are represented.
 		if (appConfig.getValueBool("on_demand")) {
-			if (newDatabaseItem.type == ItemType.remote || newDatabaseItem.driveId != appConfig.defaultDriveId) {
-				addLogEntry("Skipping shared item in experimental on-demand preview: " ~ newItemPath, ["verbose"]);
-				return;
-			}
 			if (newDatabaseItem.type == ItemType.file && !localPathExistsForConsistency(newItemPath)) {
 				saveCloudOnlyPreviewItem(newDatabaseItem, onedriveJSONItem, newItemPath);
 				return;

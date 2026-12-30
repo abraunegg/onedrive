@@ -21,7 +21,7 @@ version (OnDemand) {
 	// The listing cursor is private to the authenticated namespace session.
 	// Row IDs are positioning tokens only, never remote identity.
 	struct OnDemandListingCursor {
-		private string path, driveId, parentId, lastRowId, changes, dataVersion;
+		private string path, rootDriveId, driveId, parentId, lastRowId, changes, dataVersion;
 		private ulong vacuumGeneration;
 		private bool active;
 	}
@@ -1028,8 +1028,9 @@ final class ItemDatabase {
 	}
 
 	version (OnDemand) {
-		// Resolve only within the configured drive, without following shared shortcuts.
-		// Unlike selectByPath, a query failure cannot masquerade as an absent item.
+		// Resolve the namespace path, following shared-folder shortcuts in the same
+		// manner as selectByPath(). Unlike selectByPath, a query failure cannot
+		// masquerade as an absent item.
 		private bool resolveNamespaceItem(string path, string rootDriveId, out Item item) {
 			Item current = { driveId: rootDriveId };
 			string relativePath = "root/" ~ (startsWith(path, "./") || path == "." ? path.chompPrefix(".") : path);
@@ -1048,8 +1049,21 @@ final class ItemDatabase {
 				}
 				current = buildItem(rows);
 				rows.step();
-				if (!rows.empty || current.type == ItemType.remote) {
-					throw new Exception("Ambiguous or unsupported on-demand namespace identity");
+				if (!rows.empty) {
+					throw new Exception("Ambiguous on-demand namespace identity");
+				}
+				if (current.type == ItemType.remote) {
+					if (current.remoteDriveId.length == 0 || current.remoteId.length == 0) {
+						return false;
+					}
+					Item child;
+					if (!selectById(current.remoteDriveId, current.remoteId, child)) {
+						return false;
+					}
+					if (child.type == ItemType.remote) {
+						return false;
+					}
+					current = child;
 				}
 			}
 			item = current;
@@ -1109,7 +1123,7 @@ final class ItemDatabase {
 			auto dataVersion = namespaceRevision("PRAGMA data_version");
 			if (changes.empty) return `{"status":"unavailable"}`;
 			if (continuation) {
-				if (!cursor.active || cursor.path != path || cursor.driveId != rootDriveId) return `{"status":"busy"}`;
+				if (!cursor.active || cursor.path != path || cursor.rootDriveId != rootDriveId) return `{"status":"busy"}`;
 				if (cursor.changes != changes || cursor.dataVersion != dataVersion ||
 					cursor.vacuumGeneration != namespaceVacuumGeneration) return `{"status":"busy"}`;
 			} else {
@@ -1118,7 +1132,8 @@ final class ItemDatabase {
 				if (!resolveNamespaceItem(path, rootDriveId, item) || (item.type != ItemType.dir && item.type != ItemType.root))
 					return `{"status":"not_found"}`;
 				cursor.path = path;
-				cursor.driveId = rootDriveId;
+				cursor.rootDriveId = rootDriveId;
+				cursor.driveId = item.driveId;
 				cursor.parentId = item.id;
 				cursor.changes = changes;
 				cursor.dataVersion = dataVersion;
@@ -1131,7 +1146,7 @@ final class ItemDatabase {
 				"SELECT rowid,name,length(CAST(name AS BLOB)) FROM item INDEXED BY item_children_idx WHERE driveId=?1 AND parentId=?2 AND rowid>CAST(?3 AS INTEGER) AND type='file' AND hydrationState=2 ORDER BY rowid LIMIT 129" :
 				"SELECT rowid,name,length(CAST(name AS BLOB)) FROM item INDEXED BY item_children_idx WHERE driveId=?1 AND parentId=?2 AND type='file' AND hydrationState=2 ORDER BY rowid LIMIT 129");
 			scope(exit) query.finalise();
-			query.bind(1, rootDriveId);
+			query.bind(1, cursor.driveId);
 			query.bind(2, cursor.parentId);
 			if (continuation) query.bind(3, cursor.lastRowId);
 			string lastRowId = cursor.lastRowId;
