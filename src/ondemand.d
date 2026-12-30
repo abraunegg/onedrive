@@ -1003,18 +1003,6 @@ public:
 		return false;
 	}
 
-	// A successful unmount must expose the same physical directory which
-	// was opened before FUSE covered it. Do not infer success from the
-	// exit status of fusermount3 alone.
-	bool physicalDirectoryVisible() {
-		stat_t physicalStat;
-		stat_t visibleStat;
-		return physicalDirectoryFd >= 0 &&
-			fstat(physicalDirectoryFd, &physicalStat) == 0 &&
-			stat(toStringz(syncDirectory), &visibleStat) == 0 &&
-			physicalStat.st_dev == visibleStat.st_dev && physicalStat.st_ino == visibleStat.st_ino;
-	}
-
 	void stop() {
 		// Join the namespace worker before main.d may destroy ItemDatabase.
 		// A failure to join is not an unmount failure and must not be caught
@@ -1027,12 +1015,10 @@ public:
 			running = false;
 		}
 		stopNamespace();
-		// A reaped helper does not prove that the FUSE mount is gone.
-		// Continue into unmount handling whenever the backing directory is
-		// not visible through sync_dir.
-		if (fusePid <= 0 && physicalDirectoryVisible()) {
-			return;
-		}
+		// Always attempt to unmount. The helper PID may already have been
+		// reaped while the kernel FUSE mount remains active, and the FUSE root
+		// intentionally reports the backing directory's metadata. Therefore
+		// pathname device/inode comparisons cannot determine mount presence.
 
 		// Try normal unmount first. Desktop activity may briefly hold the
 		// mount busy, so permit two further attempts before the fallback.
@@ -1061,20 +1047,17 @@ public:
 		// normal unmount. Detach the mount BEFORE terminating the helper so
 		// the physical sync_dir is not left behind a disconnected FUSE mount.
 		// Revisit this fallback before enabling writable mounts or hydration.
-		if (unmountError.length != 0 && !physicalDirectoryVisible()) {
+		if (unmountError.length != 0) {
 			if (diagnosticLevel >= 1) {
 				stderr.writeln("[FUSE] normal unmount unsuccessful; attempting lazy unmount of read-only overlay");
 			}
 			try {
 				auto result = execute(["fusermount3", "-u", "-z", syncDirectory]);
-				if (result.status == 0 && physicalDirectoryVisible()) {
+				if (result.status == 0) {
 					unmountError = null;
-					fuseDiagnostic(1, "Lazy unmount complete; physical backing directory is visible");
+					fuseDiagnostic(1, "Lazy unmount complete");
 				} else {
 					unmountError ~= "; lazy unmount exit status " ~ to!string(result.status) ~ ": " ~ result.output;
-					if (result.status == 0) {
-						unmountError ~= " (physical backing directory not visible)";
-					}
 				}
 			} catch (Exception e) {
 				unmountError ~= "; unable to execute lazy unmount: " ~ e.msg;
@@ -1106,14 +1089,11 @@ public:
 			}
 		}
 
-		// An already removed mount can produce a non-zero fusermount3 exit
-		// status. Accept it only if the original backing directory is visible.
-		if (!physicalDirectoryVisible()) {
+		// Do not infer unmount success from a stat() of sync_dir: the FUSE root
+		// deliberately mirrors the backing directory's device and inode.
+		if (unmountError.length != 0) {
 			throw new OnDemandUnmountException("Unable to verify removal of experimental FUSE overlay from sync_dir: " ~ syncDirectory ~
-				(unmountError.length ? " (" ~ unmountError ~ ")" : " (physical backing directory not visible)"));
-		}
-		if (unmountError.length) {
-			fuseDiagnostic(1, "Unmount command reported an error, but physical backing directory is visible: " ~ unmountError);
+				" (" ~ unmountError ~ ")");
 		}
 	}
 }
