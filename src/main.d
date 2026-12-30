@@ -172,6 +172,12 @@ struct MonitorRuntimeStatus {
 	ulong recycleBinFailures = 0;
 	string oneDriveReachability = "unknown";
 	string systemTimeState = "unknown";
+	string accountType;
+	string accountDisplayName;
+	string accountEmail;
+	string syncDirectory;
+	bool cloudQuotaRestricted = true;
+	long cloudQuotaRemaining;
 }
 
 MonitorRuntimeStatus monitorRuntimeStatus;
@@ -187,6 +193,29 @@ string monitorStatusFilePath() {
 	return buildNormalizedPath(buildPath(dirName(appConfig.databaseFilePath), "monitor-status.json"));
 }
 
+void captureMonitorStatusPresentation() {
+	if (!monitorRuntimeStatus.enabled) { return; }
+
+	monitorRuntimeStatus.syncDirectory = appConfig.runtimeSyncDirectory;
+	if (syncEngineInstance is null) { return; }
+
+	monitorRuntimeStatus.accountType = appConfig.accountType;
+	monitorRuntimeStatus.accountDisplayName = syncEngineInstance.accountDisplayName;
+	monitorRuntimeStatus.accountEmail = syncEngineInstance.accountEmail;
+	monitorRuntimeStatus.cloudQuotaRestricted = true;
+	monitorRuntimeStatus.cloudQuotaRemaining = 0;
+
+	string quotaDriveId = appConfig.getValueString("drive_id");
+	if (quotaDriveId.empty) {
+		quotaDriveId = appConfig.defaultDriveId;
+	}
+	if (quotaDriveId in syncEngineInstance.onlineDriveDetails) {
+		auto cloudQuota = syncEngineInstance.onlineDriveDetails[quotaDriveId];
+		monitorRuntimeStatus.cloudQuotaRestricted = cloudQuota.quotaRestricted;
+		monitorRuntimeStatus.cloudQuotaRemaining = cloudQuota.quotaRemaining;
+	}
+}
+
 void removeMonitorStatusFileIfPresent() {
 	foreach (path; [monitorStatusFilePath(), monitorStatusFilePath() ~ ".tmp"]) {
 		try {
@@ -198,7 +227,7 @@ void removeMonitorStatusFileIfPresent() {
 }
 
 void writeMonitorStatusFile() {
-	if (!monitorRuntimeStatus.enabled) return;
+	if (!monitorRuntimeStatus.enabled) { return; }
 
 	// Always publish the canonical system-time state currently held by appConfig.
 	// The early startup snapshot can legitimately begin as TIME_UNKNOWN, but any
@@ -214,6 +243,20 @@ void writeMonitorStatusFile() {
 		"application": JSONValue("onedrive"),
 		"pid": JSONValue(cast(long)getpid()),
 		"instance_id": JSONValue(monitorRuntimeStatus.instanceId),
+		"account": JSONValue([
+			"type": JSONValue(monitorRuntimeStatus.accountType),
+			"display_name": JSONValue(monitorRuntimeStatus.accountDisplayName),
+			"email": JSONValue(monitorRuntimeStatus.accountEmail)
+		]),
+		"storage": JSONValue([
+			"local": JSONValue([
+				"sync_dir": JSONValue(monitorRuntimeStatus.syncDirectory)
+			]),
+			"cloud": JSONValue([
+				"quota_restricted": JSONValue(monitorRuntimeStatus.cloudQuotaRestricted),
+				"remaining_bytes": JSONValue(monitorRuntimeStatus.cloudQuotaRemaining)
+			])
+		]),
 		"mode": JSONValue([
 			"monitor": JSONValue(true),
 			"download_only": JSONValue(appConfig.getValueBool("download_only")),
@@ -287,16 +330,18 @@ void initialiseMonitorRuntimeStatus(SysTime applicationStartedAt, MonoTime appli
 	monitorRuntimeStatus.lastCycleResult = "never_run";
 	monitorRuntimeStatus.oneDriveReachability = "unknown";
 	monitorRuntimeStatus.systemTimeState = appConfig.getSystemTimeStateString();
+	captureMonitorStatusPresentation();
 	writeMonitorStatusFile();
 }
 
 void beginMonitorRuntimeStatusCycle(ulong monitorLoopCount) {
-	if (!monitorRuntimeStatus.enabled) return;
+	if (!monitorRuntimeStatus.enabled) { return; }
 
 	monitorRuntimeStatus.monitorLoopCount = monitorLoopCount;
 	monitorRuntimeStatus.processState = "syncing";
 	monitorRuntimeStatus.currentCycleStartedAt = Clock.currTime(UTC());
 	monitorRuntimeStatus.currentCycleStartedMonotonic = MonoTime.currTime();
+	captureMonitorStatusPresentation();
 	writeMonitorStatusFile();
 }
 
@@ -308,7 +353,7 @@ void completeMonitorRuntimeStatusCycle(
 	ulong uploadFailures,
 	ulong recycleBinFailures
 ) {
-	if (!monitorRuntimeStatus.enabled) return;
+	if (!monitorRuntimeStatus.enabled) { return; }
 
 	auto completedAt = Clock.currTime(UTC());
 	long durationSeconds = 0;
@@ -335,6 +380,7 @@ void completeMonitorRuntimeStatusCycle(
 		monitorRuntimeStatus.lastSuccessfulSyncAt = completedAt;
 	}
 
+	captureMonitorStatusPresentation();
 	writeMonitorStatusFile();
 }
 
@@ -344,7 +390,7 @@ uint monitorStatusActivityDepth = 0;
 string monitorStatusPreviousState;
 
 void beginMonitorStatusActivity() {
-	if (!monitorRuntimeStatus.enabled) return;
+	if (!monitorRuntimeStatus.enabled) { return; }
 	if (monitorStatusActivityDepth++ != 0) return;
 	monitorStatusPreviousState = monitorRuntimeStatus.processState;
 	if (monitorRuntimeStatus.currentCycleStartedAt == SysTime.min) {
@@ -359,12 +405,13 @@ void endMonitorStatusActivity() {
 	if (monitorRuntimeStatus.currentCycleStartedAt == SysTime.min &&
 		monitorRuntimeStatus.processState == "syncing") {
 		monitorRuntimeStatus.processState = monitorStatusPreviousState;
+		captureMonitorStatusPresentation();
 		writeMonitorStatusFile();
 	}
 }
 
 void completeMonitorRuntimeStatusShutdown() {
-	if (!monitorRuntimeStatus.enabled) return;
+	if (!monitorRuntimeStatus.enabled) { return; }
 
 	// monitor-status.json represents a currently running --monitor process.
 	// Remove it during orderly shutdown so external consumers cannot mistake
