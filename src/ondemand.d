@@ -856,15 +856,11 @@ public:
 		bool namespaceStarted = false;
         scope(failure) {
             if (helperNamespaceFd >= 0) close(helperNamespaceFd);
-			// Once the worker and child are running, retain the backing descriptor
-			// and namespace channel for the normal shutdown path in main.d. It
-			// must be able to unmount and reap a helper that fails readiness.
+			// Never close physicalDirectoryFd here. The helper may have mounted
+			// FUSE before readiness failed. stop() must retain the backing
+			// descriptor so it can verify and remove a stale mount.
 			if (!namespaceStarted || fusePid <= 0) {
 				stopNamespace();
-				if (physicalDirectoryFd >= 0) {
-					close(physicalDirectoryFd);
-					physicalDirectoryFd = -1;
-				}
 			}
         }
 		// Both endpoints are atomically close-on-exec from creation. Only
@@ -1031,7 +1027,10 @@ public:
 			running = false;
 		}
 		stopNamespace();
-		if (fusePid <= 0) {
+		// A reaped helper does not prove that the FUSE mount is gone.
+		// Continue into unmount handling whenever the backing directory is
+		// not visible through sync_dir.
+		if (fusePid <= 0 && physicalDirectoryVisible()) {
 			return;
 		}
 
@@ -1085,19 +1084,23 @@ public:
 		// Retain the existing termination fallback, but avoid signalling a
 		// child that has already been reaped. Verify the backing directory
 		// again after the helper exits, including after an unmount failure.
-		if (!waitForHelper(unmountError.length == 0 ? 20 : 1)) {
-			kill(fusePid, SIGTERM);
-			if (!waitForHelper(20)) {
-				kill(fusePid, SIGKILL);
-				int status;
-				while (true) {
-					auto result = waitpid(fusePid, &status, 0);
-					if (result == fusePid || (result < 0 && errno == ECHILD)) {
-						fusePid = -1;
-						break;
-					}
-					if (result < 0 && errno != EINTR) {
-						throw new OnDemandUnmountException("Unable to reap experimental FUSE helper (errno " ~ to!string(errno) ~ ")");
+		// The helper may already have been reaped during startup. Never call
+		// waitpid(-1, ...), and never signal a PID that no longer exists.
+		if (fusePid > 0) {
+			if (!waitForHelper(unmountError.length == 0 ? 20 : 1)) {
+				kill(fusePid, SIGTERM);
+				if (!waitForHelper(20)) {
+					kill(fusePid, SIGKILL);
+					int status;
+					while (true) {
+						auto result = waitpid(fusePid, &status, 0);
+						if (result == fusePid || (result < 0 && errno == ECHILD)) {
+							fusePid = -1;
+							break;
+						}
+						if (result < 0 && errno != EINTR) {
+							throw new OnDemandUnmountException("Unable to reap experimental FUSE helper (errno " ~ to!string(errno) ~ ")");
+						}
 					}
 				}
 			}
