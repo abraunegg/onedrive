@@ -151,17 +151,17 @@ class SharedFolderOnDemandNamespaceCase(MonitorModeTestCaseBase):
     def _unmount_if_required(self, sync_root: Path, details: dict[str, object]) -> None:
         if self._mount_info(sync_root) is None:
             return
-        command = ["fusermount3", "-u", str(sync_root)]
-        result = run_command(command)
-        details["unmount_command"] = command_to_string(command)
-        details["unmount_returncode"] = result.returncode
-        details["unmount_stderr"] = result.stderr
-        if self._mount_info(sync_root) is not None:
-            lazy_command = ["fusermount3", "-uz", str(sync_root)]
-            lazy_result = run_command(lazy_command)
-            details["lazy_unmount_command"] = command_to_string(lazy_command)
-            details["lazy_unmount_returncode"] = lazy_result.returncode
-            details["lazy_unmount_stderr"] = lazy_result.stderr
+        cleanup_attempts = [
+            ("fusermount3", ["fusermount3", "-u", "-z", str(sync_root)]),
+            ("umount", ["umount", "-l", str(sync_root)]),
+        ]
+        for label, command in cleanup_attempts:
+            if self._mount_info(sync_root) is None:
+                break
+            result = run_command(command)
+            details[f"{label}_unmount_command"] = command_to_string(command)
+            details[f"{label}_unmount_returncode"] = result.returncode
+            details[f"{label}_unmount_stderr"] = result.stderr
         if self._mount_info(sync_root) is not None:
             raise AssertionError("Shared-folder on-demand overlay remained mounted after shutdown")
 
@@ -171,6 +171,8 @@ class SharedFolderOnDemandNamespaceCase(MonitorModeTestCaseBase):
             return self.fail_result(reason="Milestone 1 shared-folder validation requires a usable /dev/fuse")
         if not os.access("/dev/fuse", os.R_OK | os.W_OK):
             return self.fail_result(reason="Milestone 1 shared-folder validation requires read/write access to /dev/fuse")
+        if shutil.which("fusermount3") is None:
+            return self.fail_result(reason="Milestone 1 shared-folder validation requires fusermount3 on the CI runner")
         if self._mount_info(sync_root) is not None:
             return self.fail_result(reason="Cannot reset a still-mounted shared-folder on-demand namespace")
 
@@ -256,6 +258,8 @@ class SharedFolderOnDemandNamespaceCase(MonitorModeTestCaseBase):
                 try:
                     self._shutdown_monitor_process(process, shutdown_details)
                     details.update(shutdown_details)
+                    if process.returncode not in {0, 130}:
+                        failures.append(f"Monitor did not shut down cleanly: {process.returncode}")
                 except Exception as error:
                     failures.append(f"Monitor shutdown failed: {error}")
                 try:
