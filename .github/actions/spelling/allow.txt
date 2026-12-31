@@ -14,6 +14,7 @@ addrlist
 Adevice
 adminconsent
 adr
+Aead
 aeff
 Agrant
 ags
@@ -115,6 +116,7 @@ datasize
 dchar
 dcompiler
 debian
+debugdata
 debugfunction
 debuginfo
 dechunk
@@ -124,6 +126,7 @@ desynchronisation
 devicecode
 devuan
 DHAO
+dhe
 dhparams
 dirmask
 dlang
@@ -148,6 +151,7 @@ dryrun
 DTime
 Dynu
 eab
+ecdhe
 EContext
 edf
 eflag
@@ -210,6 +214,7 @@ Gibi
 GKXPN
 gmake
 gmodule
+gnutls
 GObject
 gosu
 gpg
@@ -272,6 +277,7 @@ krb
 kservices
 ksh
 kubuntu
+kyber
 lalen
 lbl
 Lcode
@@ -316,6 +322,7 @@ libpam
 libphobos
 libpsl
 libqt
+libressl
 libsepol
 libsqlite
 libssh
@@ -345,6 +352,7 @@ memtest
 microsoftonline
 mkbuilddir
 mkdb
+mlkem
 mno
 mnt
 mountpoint
@@ -468,6 +476,7 @@ pollfds
 postfields
 postfieldsize
 postun
+pqc
 prefork
 preinit
 preun

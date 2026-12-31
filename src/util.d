@@ -753,6 +753,9 @@ struct MicrosoftServiceProbeResult {
 	long httpStatusCode;
 	string serviceUrl;
 	string responseDateHeader;
+	string negotiatedTlsProtocol;
+	string negotiatedTlsCipher;
+	string negotiatedTlsKeyExchange;
 	SysTime requestStartUtc;
 	SysTime responseEndUtc;
 	MonoTime responseEndMonotonic;
@@ -787,6 +790,12 @@ MicrosoftServiceProbeResult probeMicrosoftService(ApplicationConfig appConfig, b
 
 	HTTP http = HTTP();
 	http.url = result.serviceUrl;
+	CurlTLSProbeDiagnostics tlsDiagnostics;
+	// Capture the negotiated TLS details from this same successful probe. This
+	// is diagnostic-only and does not change the TLS policy or the request.
+	http.handle.set(CurlOption.debugfunction, cast(void*) &curlTLSProbeDebugCallback);
+	http.handle.set(CurlOption.debugdata, cast(void*) &tlsDiagnostics);
+	http.verbose = true;
 	
 	// Configure timeouts based on application configuration
 	http.dnsTimeout = dur!"seconds"(appConfig.getValueLong("dns_timeout"));
@@ -838,6 +847,9 @@ MicrosoftServiceProbeResult probeMicrosoftService(ApplicationConfig appConfig, b
 			addLogEntry("Attempting to contact the Microsoft OneDrive Service");
 		}
 		http.perform();
+		result.negotiatedTlsProtocol = tlsDiagnostics.protocol;
+		result.negotiatedTlsCipher = tlsDiagnostics.cipher;
+		result.negotiatedTlsKeyExchange = tlsDiagnostics.keyExchange;
 
 		// Capture timing immediately after the transfer completes, before logging or
 		// response processing introduces unrelated delay into the measurement.
@@ -2919,6 +2931,251 @@ string getCurlVersionNumeric() {
 
 	// Return the version in the format "major.minor.patch"
 	return major.to!string ~ "." ~ minor.to!string ~ "." ~ patch.to!string;
+}
+
+private uint parseVersionComponent(string component) {
+	size_t end = 0;
+	while (end < component.length && component[end] >= '0' && component[end] <= '9') {
+		end++;
+	}
+	if (end == 0) return 0;
+	return to!uint(component[0 .. end]);
+}
+
+private bool parseRuntimeVersion(string versionText, out uint major, out uint minor, out uint patch) {
+	major = 0;
+	minor = 0;
+	patch = 0;
+
+	// curl reports backend versions in forms such as OpenSSL/3.0.16,
+	// GnuTLS/3.8.9 and LibreSSL/4.1.0. Ignore the backend name and parse
+	// only the numeric portion. OpenSSL patch releases may have a trailing
+	// letter, so each component is deliberately parsed by numeric prefix.
+	auto separator = versionText.indexOf('/');
+	if (separator >= 0) versionText = versionText[separator + 1 .. $];
+	auto components = split(versionText, ".");
+	if (components.length < 2) return false;
+
+	major = parseVersionComponent(components[0]);
+	minor = parseVersionComponent(components[1]);
+	if (components.length > 2) patch = parseVersionComponent(components[2]);
+	return true;
+}
+
+private bool runtimeVersionAtLeast(uint major, uint minor, uint patch, uint requiredMajor, uint requiredMinor, uint requiredPatch) {
+	if (major != requiredMajor) return major > requiredMajor;
+	if (minor != requiredMinor) return minor > requiredMinor;
+	return patch >= requiredPatch;
+}
+
+private bool negotiatedCipherIsModern(string protocol, string cipher) {
+	if (protocol.length == 0 || cipher.length == 0) return false;
+
+	string lowerProtocol = toLower(protocol);
+	string lowerCipher = toLower(cipher);
+	if (lowerProtocol.indexOf("tlsv1.3") >= 0) {
+		// TLS 1.3 cipher suites are modern only when libcurl exposed a known
+		// AEAD suite. Keep an unknown value from being reported as a PASS.
+		return (lowerCipher.indexOf("aes_128_gcm") >= 0) ||
+			(lowerCipher.indexOf("aes_256_gcm") >= 0) ||
+			(lowerCipher.indexOf("chacha20_poly1305") >= 0) ||
+			(lowerCipher.indexOf("chacha20-poly1305") >= 0);
+	}
+
+	// For TLS 1.2, require an authenticated forward-secret key exchange and an
+	// AEAD cipher. Explicitly reject the legacy constructions which are not an
+	// appropriate modern Microsoft-service transport baseline.
+	bool hasForwardSecretKeyExchange =
+		(lowerCipher.indexOf("ecdhe") >= 0) ||
+		(lowerCipher.indexOf("dhe") >= 0);
+	bool hasModernAeadCipher =
+		(lowerCipher.indexOf("gcm") >= 0) ||
+		(lowerCipher.indexOf("chacha20-poly1305") >= 0) ||
+		(lowerCipher.indexOf("chacha20_poly1305") >= 0);
+	bool containsLegacyConstruction =
+		(lowerCipher.indexOf("3des") >= 0) ||
+		(lowerCipher.indexOf("des-") >= 0) ||
+		(lowerCipher.indexOf("rc4") >= 0) ||
+		(lowerCipher.indexOf("null") >= 0) ||
+		(lowerCipher.indexOf("export") >= 0) ||
+		(lowerCipher.indexOf("md5") >= 0) ||
+		(lowerCipher.indexOf("cbc") >= 0);
+
+	return lowerProtocol.indexOf("tlsv1.2") >= 0 && hasForwardSecretKeyExchange && hasModernAeadCipher && !containsLegacyConstruction;
+}
+
+// Display the cryptographic capability assessment when display_running_config
+// is enabled. The supplied probe is the successful Microsoft HTTPS request
+// already performed during startup, so the negotiated TLS details are based on
+// an actual service connection rather than a version-only prediction.
+void displayCryptographyAssessment(ApplicationConfig appConfig, MicrosoftServiceProbeResult probe) {
+	if (!appConfig.getValueBool("display_running_config")) return;
+
+	auto versionInfo = curl_version_info(CURLVERSION_NOW);
+
+	addLogEntry("--------------- Cryptography Capability Assessment ---------------");
+
+	if (versionInfo is null) {
+		addLogEntry("libcurl runtime metadata                       = unavailable");
+		addLogEntry("HTTPS/TLS capability                           = UNAVAILABLE");
+		addLogEntry("Assessment result                              = WARNING: Unable to verify the TLS backend used by libcurl");
+		addLogEntry("Microsoft Graph access may fail if TLS 1.2 or TLS 1.3 is unavailable.");
+		addLogEntry("-----------------------------------------------------------------");
+		addLogEntry();
+		return;
+	}
+
+	uint curlVersionNum = versionInfo.version_num;
+	string curlVersion = getCurlVersionNumeric();
+	string sslBackend = versionInfo.ssl_version is null ? "not reported" : to!string(versionInfo.ssl_version);
+	// The D binding used by this project does not expose the C
+	// CURL_VERSION_SSL macro. curl_version_info() documents ssl_version as
+	// null when libcurl has no SSL/TLS support, so use that runtime field
+	// directly instead of depending on an unavailable binding constant.
+	bool httpsAvailable = versionInfo.ssl_version !is null;
+
+	addLogEntry("libcurl version                                = " ~ curlVersion);
+	addLogEntry("TLS backend used by libcurl                    = " ~ sslBackend);
+	addLogEntry("HTTPS/TLS support                              = " ~ (httpsAvailable ? "available" : "UNAVAILABLE"));
+	addLogEntry("Microsoft endpoint assessed                    = " ~ (probe.serviceUrl.length ? probe.serviceUrl : "not available"));
+	addLogEntry("Probe performed                                = unauthenticated HTTPS HEAD to the configured identity endpoint");
+	addLogEntry("Graph API request at this point                = not performed");
+
+	if (!httpsAvailable) {
+		addLogEntry("TLS 1.2 capability                             = UNAVAILABLE");
+		addLogEntry("TLS 1.3 capability                             = UNAVAILABLE");
+		addLogEntry("Modern cipher suite assessment                 = unavailable without HTTPS/TLS support");
+		addLogEntry("Assessment result                              = WARNING: This platform cannot establish HTTPS connections with libcurl");
+		addLogEntry("Microsoft Graph authentication and synchronisation will fail.");
+		addLogEntry("-----------------------------------------------------------------");
+		addLogEntry();
+		return;
+	}
+
+	// The client currently requires TLS 1.2 or TLS 1.3. The successful probe
+	// below is direct evidence of the HTTPS connection negotiated with the
+	// specific Microsoft endpoint shown above. This startup probe is performed
+	// before the Microsoft Graph API is initialised or contacted.
+	if (probe.reachable && probe.negotiatedTlsProtocol.length) {
+		addLogEntry("TLS protocol negotiated with assessed endpoint = " ~ probe.negotiatedTlsProtocol);
+		addLogEntry("TLS cipher negotiated with assessed endpoint   = " ~ (probe.negotiatedTlsCipher.length ? probe.negotiatedTlsCipher : "not reported by libcurl"));
+		addLogEntry("TLS key exchange with assessed endpoint        = " ~ (probe.negotiatedTlsKeyExchange.length ? probe.negotiatedTlsKeyExchange : "not reported by libcurl"));
+	} else if (probe.reachable) {
+		addLogEntry("TLS protocol negotiated with assessed endpoint = not reported by libcurl");
+		addLogEntry("TLS cipher negotiated with assessed endpoint   = not reported by libcurl");
+		addLogEntry("TLS key exchange with assessed endpoint        = not reported by libcurl");
+	} else {
+		addLogEntry("TLS protocol negotiated with assessed endpoint = unavailable (Microsoft HTTPS probe failed)");
+		addLogEntry("TLS cipher negotiated with assessed endpoint   = unavailable (Microsoft HTTPS probe failed)");
+		addLogEntry("TLS key exchange with assessed endpoint        = unavailable (Microsoft HTTPS probe failed)");
+	}
+
+	bool pqcKeyExchangeNegotiated = false;
+	if (probe.negotiatedTlsKeyExchange.length) {
+		string lowerKeyExchange = toLower(probe.negotiatedTlsKeyExchange);
+		pqcKeyExchangeNegotiated =
+			(lowerKeyExchange.indexOf("mlkem") >= 0) ||
+			(lowerKeyExchange.indexOf("kyber") >= 0);
+		if (pqcKeyExchangeNegotiated) {
+			addLogEntry("PQC key exchange on assessed endpoint          = YES (" ~ probe.negotiatedTlsKeyExchange ~ ")");
+		} else {
+			addLogEntry("PQC key exchange on assessed endpoint          = NO (classical " ~ probe.negotiatedTlsKeyExchange ~ ")");
+		}
+	} else if (probe.reachable) {
+		addLogEntry("PQC key exchange on assessed endpoint          = not reported by libcurl");
+	} else {
+		addLogEntry("PQC key exchange on assessed endpoint          = unavailable (Microsoft HTTPS probe failed)");
+	}
+
+	if (probe.reachable && probe.negotiatedTlsProtocol.length) {
+		string lowerNegotiatedProtocol = toLower(probe.negotiatedTlsProtocol);
+		if (lowerNegotiatedProtocol.indexOf("tlsv1.2") >= 0) {
+			addLogEntry("TLS 1.2 capability                             = CONFIRMED by assessed endpoint handshake");
+		} else if (lowerNegotiatedProtocol.indexOf("tlsv1.3") >= 0) {
+			addLogEntry("TLS 1.2 capability                             = not directly exercised; TLS 1.3 was negotiated successfully");
+		} else {
+			addLogEntry("TLS 1.2 capability                             = not confirmed by negotiated protocol");
+		}
+	} else if (probe.reachable) {
+		addLogEntry("TLS 1.2 capability                             = not confirmed by libcurl diagnostics");
+	} else {
+		addLogEntry("TLS 1.2 capability                             = unavailable (Microsoft HTTPS probe failed)");
+	}
+
+	if (probe.reachable && probe.negotiatedTlsProtocol.length && probe.negotiatedTlsCipher.length) {
+		if (negotiatedCipherIsModern(probe.negotiatedTlsProtocol, probe.negotiatedTlsCipher)) {
+			addLogEntry("Modern cipher suite assessment                 = PASS (assessed endpoint negotiated a modern TLS protocol/cipher)");
+		} else {
+			addLogEntry("Modern cipher suite assessment                 = WARNING (assessed endpoint negotiated a non-modern TLS protocol/cipher)");
+		}
+	} else if (probe.reachable) {
+		addLogEntry("Modern cipher suite assessment                 = UNABLE TO ASSESS (successful HTTPS probe did not expose negotiated TLS details)");
+	} else {
+		addLogEntry("Modern cipher suite assessment                 = UNAVAILABLE (Microsoft HTTPS probe failed)");
+	}
+
+	uint backendMajor;
+	uint backendMinor;
+	uint backendPatch;
+	bool backendVersionKnown = parseRuntimeVersion(sslBackend, backendMajor, backendMinor, backendPatch);
+	string lowerBackend = toLower(sslBackend);
+	bool isLibreSSL = lowerBackend.indexOf("libressl") >= 0;
+	bool isOpenSSL = !isLibreSSL && lowerBackend.indexOf("openssl") >= 0;
+	bool isGnuTLS = lowerBackend.indexOf("gnutls") >= 0;
+	bool tls13Available = false;
+	bool tls13AssessmentKnown = false;
+
+	// libcurl added the TLS 1.3 selection range in 7.61.0. Backend support is
+	// then determined from the backend version. LibreSSL additionally requires
+	// curl 8.3.0 for libcurl TLS 1.3 cipher-suite handling.
+	if (curlVersionNum < 0x073d00) {
+		tls13AssessmentKnown = true;
+		tls13Available = false;
+	} else if (backendVersionKnown && isOpenSSL) {
+		tls13AssessmentKnown = true;
+		tls13Available = runtimeVersionAtLeast(backendMajor, backendMinor, backendPatch, 1, 1, 1);
+	} else if (backendVersionKnown && isGnuTLS) {
+		tls13AssessmentKnown = true;
+		tls13Available = runtimeVersionAtLeast(backendMajor, backendMinor, backendPatch, 3, 6, 4);
+	} else if (backendVersionKnown && isLibreSSL) {
+		tls13AssessmentKnown = true;
+		tls13Available = runtimeVersionAtLeast(backendMajor, backendMinor, backendPatch, 3, 4, 1) && curlVersionNum >= 0x080300;
+	}
+
+	string lowerNegotiatedProtocol = toLower(probe.negotiatedTlsProtocol);
+	bool negotiatedTls13 = lowerNegotiatedProtocol.indexOf("tlsv1.3") >= 0;
+	bool negotiatedTls12 = lowerNegotiatedProtocol.indexOf("tlsv1.2") >= 0;
+	if (negotiatedTls13) {
+		addLogEntry("TLS 1.3 capability                             = CONFIRMED by assessed endpoint handshake");
+	} else if (tls13AssessmentKnown) {
+		addLogEntry("TLS 1.3 capability                             = " ~ (tls13Available ? "available (metadata assessment)" : "NOT AVAILABLE"));
+	} else {
+		addLogEntry("TLS 1.3 capability                             = unknown (unrecognised TLS backend)");
+	}
+
+	addLogEntry("Microsoft Graph documented TLS baseline        = TLS 1.2 or TLS 1.3");
+	addLogEntry("Microsoft Graph PQC status                     = no published requirement known to this client");
+	addLogEntry("Microsoft Graph TLS assessment at this point   = not yet performed; Graph API has not been contacted");
+
+	if (!probe.reachable) {
+		addLogEntry("Assessment result                              = WARNING: The assessed Microsoft endpoint probe failed; TLS compatibility could not be confirmed");
+	} else if (negotiatedTls13) {
+		addLogEntry("Assessment result                              = Assessed Microsoft endpoint HTTPS access succeeded with TLS 1.3");
+		addLogEntry("TLS 1.2 was not directly exercised by this probe.");
+		addLogEntry("PQC key exchange on the assessed endpoint was " ~ (pqcKeyExchangeNegotiated ? "negotiated." : "not negotiated."));
+	} else if (negotiatedTls12) {
+		addLogEntry("Assessment result                              = Assessed Microsoft endpoint HTTPS access succeeded with TLS 1.2");
+		addLogEntry("PQC key exchange on the assessed endpoint was " ~ (pqcKeyExchangeNegotiated ? "negotiated." : "not negotiated."));
+	} else if (!tls13AssessmentKnown || !tls13Available) {
+		addLogEntry("Assessment result                              = NOTICE: Assessed Microsoft endpoint HTTPS access succeeded, but the negotiated TLS protocol requires review");
+		addLogEntry("Microsoft Graph-specific TLS remains unassessed until the Graph API is contacted.");
+	} else {
+		addLogEntry("Assessment result                              = Assessed Microsoft endpoint HTTPS access succeeded; TLS 1.2/TLS 1.3 capability is available from metadata");
+		addLogEntry("Microsoft Graph-specific TLS remains unassessed until the Graph API is contacted.");
+	}
+
+	addLogEntry("-----------------------------------------------------------------");
+	addLogEntry();
 }
 
 // Test the curl version against known curl versions with HTTP/2 issues
