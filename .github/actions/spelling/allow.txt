@@ -16,6 +16,7 @@ addrlist
 Adevice
 adminconsent
 adr
+Aead
 aeff
 Agrant
 ags
@@ -128,6 +129,7 @@ datasize
 dchar
 dcompiler
 debian
+debugdata
 debugfunction
 debuginfo
 dechunk
@@ -138,6 +140,7 @@ devicecode
 devuan
 dfuse
 DHAO
+dhe
 dhparams
 dirfil
 dirh
@@ -165,6 +168,7 @@ dryrun
 DTime
 Dynu
 eab
+ecdhe
 EContext
 edf
 eflag
@@ -174,7 +178,6 @@ ele
 endinaness
 enduml
 entra
-Entra
 envp
 eopkg
 epel
@@ -236,6 +239,7 @@ Gibi
 GKXPN
 gmake
 gmodule
+gnutls
 GObject
 gosu
 gpg
@@ -300,6 +304,7 @@ krb
 kservices
 ksh
 kubuntu
+kyber
 lalen
 lbl
 Lcode
@@ -346,6 +351,7 @@ libpam
 libphobos
 libpsl
 libqt
+libressl
 libsepol
 libsqlite
 libssh
@@ -380,6 +386,7 @@ microsoftonline
 mkbuilddir
 mkdb
 mkdirat
+mlkem
 mno
 mnt
 modtime
@@ -496,12 +503,12 @@ outp
 overallocated
 paalkr
 pacman
-pathconf
 paddr
 pamac
 parentid
 passoff
 pastebin
+pathconf
 pctcpu
 permessage
 pfa
@@ -525,6 +532,7 @@ pollhandle
 postfields
 postfieldsize
 postun
+pqc
 pread
 prefork
 preinit
@@ -546,7 +554,6 @@ qewrqwerwqer
 Qmark
 qpos
 Quadlet
-quadlet
 QWords
 qxor
 raf
@@ -566,7 +573,6 @@ readln
 readret
 reauth
 Recvd
-rerunnable
 recvfd
 redhat
 redownloaded
@@ -576,6 +582,7 @@ relro
 removexattr
 renameat
 repology
+rerunnable
 restic
 restorecon
 resyncs
@@ -661,8 +668,8 @@ sooooo
 specpart
 SSLVERSION
 startuml
-statfs
 stat'ing
+statfs
 statm
 stbuf
 stdc

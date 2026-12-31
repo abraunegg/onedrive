@@ -4,6 +4,7 @@ module curlEngine;
 // What does this module require to function?
 import std.net.curl;
 import etc.c.curl;
+import std.array : split;
 import std.datetime;
 import std.conv;
 import std.file;
@@ -11,7 +12,7 @@ import std.format;
 import std.json;
 import std.stdio;
 import std.range;
-import std.string : indexOf, toLower;
+import std.string : indexOf, toLower, strip;
 import std.algorithm.searching : startsWith;
 import core.sys.posix.signal;
 // Required for WebSocket Support
@@ -350,6 +351,37 @@ extern(C) int curlHTTPSDebugCallback(void* handle, int type, char* data, ulong s
 		}
 	} catch (Throwable) {
 		// Debug logging must never interfere with the HTTP operation.
+	}
+
+	return 0;
+}
+
+// TLS details captured from the successful Microsoft service probe. This is
+// deliberately backend-neutral: libcurl's verbose diagnostic includes the
+// negotiated protocol and cipher regardless of whether the active backend is
+// OpenSSL, GnuTLS or LibreSSL.
+struct CurlTLSProbeDiagnostics {
+	string protocol;
+	string cipher;
+	string keyExchange;
+}
+
+extern(C) int curlTLSProbeDebugCallback(void* handle, int type, char* data, ulong size, void* userptr) nothrow {
+	try {
+		if ((userptr is null) || (data is null) || (size == 0)) return 0;
+
+		auto diagnostics = cast(CurlTLSProbeDiagnostics*) userptr;
+		string debugData = strip(data[0 .. cast(size_t) size].idup);
+		enum string tlsMarker = "SSL connection using ";
+		auto markerPosition = debugData.indexOf(tlsMarker);
+		if (markerPosition < 0) return 0;
+
+		auto negotiated = debugData[markerPosition + tlsMarker.length .. $].split(" / ");
+		if (negotiated.length > 0) diagnostics.protocol = negotiated[0].strip();
+		if (negotiated.length > 1) diagnostics.cipher = negotiated[1].strip();
+		if (negotiated.length > 2) diagnostics.keyExchange = negotiated[2].strip();
+	} catch (Throwable) {
+		// TLS diagnostics must never interfere with the connectivity probe.
 	}
 
 	return 0;
