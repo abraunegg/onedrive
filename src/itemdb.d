@@ -13,17 +13,17 @@ import std.json;
 import std.conv;
 import std.traits : EnumMembers;
 version (OnDemand) {
+	import core.sync.condition : Condition;
 	import core.sync.mutex : Mutex;
+	import core.time : MonoTime, dur;
 	import std.utf : validate;
 }
 
 version (OnDemand) {
 	// The listing cursor is private to the authenticated namespace session.
-	// Row IDs are positioning tokens only, never remote identity.
 	struct OnDemandListingCursor {
-		private string path, rootDriveId, driveId, parentId, lastRowId, changes, dataVersion;
-		private ulong vacuumGeneration;
-		private bool active;
+		private string path, rootDriveId;
+		private string[] names;
 	}
 
 	bool validOnDemandNamespacePath(const(char)[] path) {
@@ -313,7 +313,8 @@ final class ItemDatabase {
 		// The recursive mutex implements Object.Monitor, retaining all existing
 		// synchronized(databaseLock) semantics while permitting a tryLock.
 		private Mutex databaseLock;
-		private ulong namespaceVacuumGeneration;
+		private Condition namespaceReady;
+		private bool namespaceWaiting;
 	} else {
 		private Object databaseLock;
 	}
@@ -323,6 +324,7 @@ final class ItemDatabase {
 		// Initialise the database monitor used to serialise all database access
 		version (OnDemand) {
 			databaseLock = new Mutex();
+			namespaceReady = new Condition(databaseLock);
 		} else {
 			databaseLock = new Object();
 		}
@@ -1070,14 +1072,36 @@ final class ItemDatabase {
 			return true;
 		}
 
+		// Allow brief contention within the helper's 250 ms reply timeout.
+		// Release the mutex while waiting for the sync thread to commit or roll back.
+		private bool lockOnDemandRead() {
+			import core.thread : Thread;
+			auto deadline = MonoTime.currTime() + dur!"msecs"(200);
+			while (!databaseLock.tryLock()) {
+				if (MonoTime.currTime() >= deadline) return false;
+				Thread.sleep(dur!"usecs"(50));
+			}
+			bool ready = false;
+			scope(exit) { if (!ready) databaseLock.unlock(); }
+			if (!databaseInitialised) return false;
+			if (db.inTransaction()) {
+				namespaceWaiting = true;
+				scope(exit) {
+					namespaceWaiting = false;
+					namespaceReady.notify();
+				}
+				while (db.inTransaction()) {
+					auto now = MonoTime.currTime();
+					if (now >= deadline || !namespaceReady.wait(deadline - now)) return false;
+				}
+			}
+			ready = true;
+			return true;
+		}
+
 		string lookupOnDemandMetadata(string path, string rootDriveId) {
-			if (!databaseLock.tryLock()) {
-				return `{"status":"busy"}`;
-			}
+			if (!lockOnDemandRead()) return `{"status":"busy"}`;
 			scope(exit) databaseLock.unlock();
-			if (!databaseInitialised || db.inTransaction()) {
-				return `{"status":"busy"}`;
-			}
 			Item item;
 			if (!resolveNamespaceItem(path, rootDriveId, item)) {
 				return `{"status":"not_found"}`;
@@ -1097,91 +1121,65 @@ final class ItemDatabase {
 			]).toString();
 		}
 
-		// SQLite's connection is shared with the sync engine and exclusively locked.
-		// total_changes() detects even rolled-back writes conservatively; data_version
-		// additionally detects commits by other connections on SQLite that exposes it.
-		private string namespaceRevision(string sql) {
-			auto statement = db.prepare(sql);
-			scope(exit) statement.finalise();
-			auto rows = statement.execStrictRead();
-			return rows.empty ? null : rows.front[0].idup;
-		}
-
-		// A bounded page releases the database lock before any IPC wait. Reject a
-		// changed revision rather than emitting an inconsistent successful listing.
+		// Capture just this directory's cloud-only names once. Later IPC pages
+		// need neither a database lock nor an unchanged database revision.
 		string listOnDemandChildren(string path, string rootDriveId, ref OnDemandListingCursor cursor,
 			bool continuation, size_t byteBudget) {
-			if (!databaseLock.tryLock()) {
-				cursor = OnDemandListingCursor.init;
-				return `{"status":"busy"}`;
-			}
-			scope(exit) databaseLock.unlock();
 			bool keepCursor = false;
 			scope(exit) { if (!keepCursor) cursor = OnDemandListingCursor.init; }
-			if (!databaseInitialised || db.inTransaction()) return `{"status":"busy"}`;
-			auto changes = namespaceRevision("SELECT total_changes()");
-			auto dataVersion = namespaceRevision("PRAGMA data_version");
-			if (changes.empty) return `{"status":"unavailable"}`;
 			if (continuation) {
-				if (!cursor.active || cursor.path != path || cursor.rootDriveId != rootDriveId) return `{"status":"busy"}`;
-				if (cursor.changes != changes || cursor.dataVersion != dataVersion ||
-					cursor.vacuumGeneration != namespaceVacuumGeneration) return `{"status":"busy"}`;
+				if (cursor.names.empty || cursor.path != path || cursor.rootDriveId != rootDriveId) return `{"status":"busy"}`;
 			} else {
 				cursor = OnDemandListingCursor.init;
+				if (!lockOnDemandRead()) return `{"status":"busy"}`;
+				scope(exit) databaseLock.unlock();
 				Item item;
 				if (!resolveNamespaceItem(path, rootDriveId, item) || (item.type != ItemType.dir && item.type != ItemType.root))
 					return `{"status":"not_found"}`;
 				cursor.path = path;
 				cursor.rootDriveId = rootDriveId;
-				cursor.driveId = item.driveId;
-				cursor.parentId = item.id;
-				cursor.changes = changes;
-				cursor.dataVersion = dataVersion;
-				cursor.vacuumGeneration = namespaceVacuumGeneration;
+				auto query = db.prepare("SELECT name,length(CAST(name AS BLOB)) FROM item INDEXED BY item_children_idx WHERE driveId=?1 AND parentId=?2 AND type='file' AND hydrationState=2 ORDER BY rowid");
+				scope(exit) query.finalise();
+				query.bind(1, item.driveId);
+				query.bind(2, item.id);
+				auto rows = query.execStrictRead();
+				bool skippedLongName;
+				while (!rows.empty) {
+					auto name = rows.front[0];
+					// Reject embedded NULs before copying the borrowed SQLite text.
+					if (name.length != to!size_t(rows.front[1])) return `{"status":"unrepresentable"}`;
+					if (name.length > 255) {
+						skippedLongName = true;
+					} else {
+						cursor.names ~= name.idup;
+					}
+					rows.step();
+				}
+				if (skippedLongName) addLogEntry("WARNING: Skipping on-demand filenames longer than 255 bytes in: " ~ path, ["info"]);
 			}
 
-			// The existing (driveId,parentId) index also orders the matching row IDs.
-			// A keyset seek avoids an OFFSET scan or re-sorting all children per page.
-			auto query = db.prepare(continuation ?
-				"SELECT rowid,name,length(CAST(name AS BLOB)) FROM item INDEXED BY item_children_idx WHERE driveId=?1 AND parentId=?2 AND rowid>CAST(?3 AS INTEGER) AND type='file' AND hydrationState=2 ORDER BY rowid LIMIT 129" :
-				"SELECT rowid,name,length(CAST(name AS BLOB)) FROM item INDEXED BY item_children_idx WHERE driveId=?1 AND parentId=?2 AND type='file' AND hydrationState=2 ORDER BY rowid LIMIT 129");
-			scope(exit) query.finalise();
-			query.bind(1, cursor.driveId);
-			query.bind(2, cursor.parentId);
-			if (continuation) query.bind(3, cursor.lastRowId);
-			string lastRowId = cursor.lastRowId;
 			string reply = `{"status":"ok","names":[`;
 			immutable string moreSuffix = `],"more":false}`;
 			size_t count;
 			string directory = path == "." ? "/" : path[1 .. $];
-			auto rows = query.execStrictRead();
-			while (!rows.empty && count < 128) {
-				auto name = rows.front[1];
-				// The SQLite text wrapper exposes C strings. Detect embedded NUL
-				// explicitly via the original byte length before using the name.
-				if (name.length != to!size_t(rows.front[2]) || !validOnDemandNamespaceChild(directory, name)) {
+			while (count < cursor.names.length && count < 128) {
+				auto name = cursor.names[count];
+				if (!validOnDemandNamespaceChild(directory, name)) {
 					addLogEntry("WARNING: On-demand directory contains a filename that cannot be represented locally: " ~ path, ["info"]);
 					return `{"status":"unrepresentable"}`;
 				}
-				string encoded = JSONValue(name.idup).toString();
+				string encoded = JSONValue(name).toString();
 				if (reply.length + (count ? 1 : 0) + encoded.length + moreSuffix.length > byteBudget) {
 					if (!count) return `{"status":"response_too_large"}`;
 					break;
 				}
 				if (count) reply ~= ",";
 				reply ~= encoded;
-				lastRowId = rows.front[0].idup;
 				++count;
-				rows.step();
 			}
-			bool more = !rows.empty;
-			query.finalise();
-			if (namespaceRevision("PRAGMA data_version") != dataVersion ||
-				namespaceRevision("SELECT total_changes()") != changes) return `{"status":"busy"}`;
-			cursor.lastRowId = lastRowId;
-			cursor.active = more;
-			keepCursor = more;
-			return reply ~ (more ? `],"more":true}` : moreSuffix);
+			cursor.names = cursor.names[count .. $];
+			keepCursor = !cursor.names.empty;
+			return reply ~ (keepCursor ? `],"more":true}` : moreSuffix);
 		}
 
 	}
@@ -1840,8 +1838,6 @@ final class ItemDatabase {
 				// Ensure there are no pending operations by performing a PASSIVE checkpoint
 				db.exec("PRAGMA wal_checkpoint(PASSIVE);");
 				
-				// VACUUM may renumber row IDs without changing total_changes().
-				version (OnDemand) { ++namespaceVacuumGeneration; }
 				// Prepare and execute VACUUM statement
 				Statement stmt = db.prepare("VACUUM;");
 				scope(exit) stmt.finalise();  // Ensure the statement is finalised when we exit
@@ -1910,6 +1906,11 @@ final class ItemDatabase {
 				return;
 			}
 
+			version (OnDemand) {
+				// Let the single namespace reader woken by the previous commit
+				// acquire the mutex before starting another batch.
+				if (namespaceWaiting) namespaceReady.wait(dur!"msecs"(10));
+			}
 			try {
 				if (debugLogging) {addLogEntry("Beginning a database transaction", ["debug"]);}
 				db.exec("BEGIN TRANSACTION;");
@@ -1939,6 +1940,7 @@ final class ItemDatabase {
 			try {
 				if (debugLogging) {addLogEntry("Committing the database transaction", ["debug"]);}
 				db.exec("COMMIT;");
+				version (OnDemand) { if (namespaceWaiting) namespaceReady.notify(); }
 			} catch (SqliteException exception) {
 				addLogEntry();
 				databaseFailureCount++;
@@ -1963,6 +1965,7 @@ final class ItemDatabase {
 			try {
 				if (debugLogging) {addLogEntry("Rolling back the database transaction", ["debug"]);}
 				db.exec("ROLLBACK;");
+				version (OnDemand) { if (namespaceWaiting) namespaceReady.notify(); }
 			} catch (SqliteException exception) {
 				addLogEntry();
 				databaseFailureCount++;

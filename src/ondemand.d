@@ -240,7 +240,8 @@ public:
 		pollfd pfd;
 		pfd.fd = fd;
 		pfd.events = POLLIN;
-		int ready = poll(&pfd, 1, NAMESPACE_TIMEOUT_MS);
+		// Only the first page needs time to capture the whole directory.
+		int ready = poll(&pfd, 1, pendingOperation == NamespaceOperation.listStart ? 1000 : NAMESPACE_TIMEOUT_MS);
 		if (ready == 0 || (ready < 0 && errno == EINTR)) {
 			fuseDiagnostic(2, "namespace reply pending; returning EAGAIN");
 			return parseJSON(`{"status":"busy"}`);
@@ -674,7 +675,16 @@ int runOnDemandFuseHelper(string physicalDirectoryFdArgument, string syncDirecto
 		if (fcntl(physicalDirectoryFd, F_SETFD, FD_CLOEXEC) < 0 || fstat(physicalDirectoryFd, &backingStat) != 0 || !S_ISDIR(backingStat.st_mode) || !protectNamespaceEndpoint(namespaceFd)) {
 			throw new OnDemandException("Invalid or unprotected FUSE helper descriptors");
 		}
-		auto namespaceClient = new OnDemandNamespaceClient(namespaceFd, getppid());
+		auto parentPid = getppid();
+		version (linux) {
+			// If the client is killed it cannot run stop(). Terminate this helper
+			// so fusermount3 can detach the disconnected read-only overlay.
+			import core.sys.linux.sys.prctl : prctl, PR_SET_PDEATHSIG;
+			if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 || getppid() != parentPid) {
+				throw new OnDemandException("Unable to monitor the on-demand parent process");
+			}
+		}
+		auto namespaceClient = new OnDemandNamespaceClient(namespaceFd, parentPid);
         scope(exit) namespaceClient.closeChannel();
         // Root may not have been populated yet on first run. The reply itself
         // proves the communication channel; subsequent lookups are diagnostic.
@@ -690,7 +700,7 @@ int runOnDemandFuseHelper(string physicalDirectoryFdArgument, string syncDirecto
 		}
         auto operations = new OnDemandPassthroughOperations(physicalDirectoryFd, namespaceClient);
         auto fuse = new Fuse("onedrive-on-demand", true, false);
-        fuse.mount(operations, syncDirectory, ["ro", "default_permissions"]);
+        fuse.mount(operations, syncDirectory, ["ro", "default_permissions", "auto_unmount"]);
         return 0;
     } catch (Exception e) {
         stderr.writeln("[FUSE] helper failed: ", e.msg);
