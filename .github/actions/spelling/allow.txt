@@ -475,6 +475,7 @@ nto
 ntransactional
 ntransient
 nullpath
+NULs
 nunless
 nuntil
 nupgrade
@@ -533,6 +534,7 @@ postfields
 postfieldsize
 postun
 pqc
+prctl
 pread
 prefork
 preinit
@@ -669,8 +671,8 @@ sooooo
 specpart
 SSLVERSION
 startuml
-stat'ing
 statfs
+stat'ing
 statm
 stbuf
 stdc
@@ -742,6 +744,7 @@ Unraid
 upn
 urandom
 urlify
+usecs
 userinfo
 usermod
 userns
