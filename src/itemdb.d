@@ -12,6 +12,57 @@ import core.stdc.stdlib;
 import std.json;
 import std.conv;
 import std.traits : EnumMembers;
+version (OnDemand) {
+	import core.sync.condition : Condition;
+	import core.sync.mutex : Mutex;
+	import core.time : MonoTime, dur;
+	import std.utf : validate;
+}
+
+version (OnDemand) {
+	// The listing cursor is private to the authenticated namespace session.
+	struct OnDemandListingCursor {
+		private string path, rootDriveId;
+		private string[] names;
+	}
+
+	bool validOnDemandNamespacePath(const(char)[] path) {
+		if (path.length == 0 || path.length > 4095 || path[0] != '/') {
+			return false;
+		}
+		if (path == "/") {
+			return true;
+		}
+		// Do not let malformed UTF-8 reach the existing database path resolver.
+		// Use indexed bytes for component checks, avoiding implicit Unicode decoding.
+		try {
+			validate(path);
+		} catch (Exception e) {
+			return false;
+		}
+		size_t depth;
+		size_t start = 1;
+		for (size_t i = 1; i <= path.length; ++i) {
+			if (i < path.length && path[i] == '\0') {
+				return false;
+			}
+			if (i == path.length || path[i] == '/') {
+				auto part = path[start .. i];
+				if (part.length == 0 || part.length > 255 || part == "." || part == ".." || ++depth > 128) {
+					return false;
+				}
+				start = i + 1;
+			}
+		}
+		return true;
+	}
+
+	bool validOnDemandNamespaceChild(const(char)[] directory, const(char)[] name) {
+		foreach (c; name) if (c == '/') return false;
+		return name.length != 0 && validOnDemandNamespacePath(
+			(directory == "/" ? "/" : directory ~ "/") ~ name);
+	}
+}
 
 // What other modules that we have created do we need to import?
 import sqlite;
@@ -25,6 +76,14 @@ enum ItemType {
 	remote,
 	root,
 	unknown
+}
+
+// Stable local file residency, independent of the existing syncStatus flag.
+// Unknown is also the default for directories and unclassified file records.
+enum HydrationState : int {
+	unknown = 0,
+	hydrated = 1,
+	cloudOnly = 2
 }
 
 // Keep the physical item table column order in one place.
@@ -51,7 +110,8 @@ private enum ItemDatabaseColumn : size_t {
 	syncStatus,
 	size,
 	relocDriveId,
-	relocParentId
+	relocParentId,
+	hydrationState
 }
 
 // Derived from the actual enum members above; the enum contains only real database columns.
@@ -78,6 +138,7 @@ struct Item {
 	string   size;
 	string   relocDriveId;
 	string   relocParentId;
+	HydrationState hydrationState = HydrationState.unknown;
 }
 
 // Minimal database projection used to walk a subtree for authoritative
@@ -234,7 +295,7 @@ Item makeDatabaseItem(JSONValue driveItem) {
 final class ItemDatabase {
 	// Increment when the stored item database schema or tracked-state semantics
 	// require existing database state to be rebuilt.
-	immutable int itemDatabaseVersion = 19;
+	immutable int itemDatabaseVersion = 20;
 
 	Database db;
 	string insertItemStmt;
@@ -248,12 +309,25 @@ final class ItemDatabase {
 	string selectRemoteTypeByRemoteDriveIdStmt;
 	string deleteItemByIdStmt;
 	bool databaseInitialised = false;
-	private Object databaseLock;
+	version (OnDemand) {
+		// The recursive mutex implements Object.Monitor, retaining all existing
+		// synchronized(databaseLock) semantics while permitting a tryLock.
+		private Mutex databaseLock;
+		private Condition namespaceReady;
+		private bool namespaceWaiting;
+	} else {
+		private Object databaseLock;
+	}
 	private ulong databaseFailureCount;
 	
 	this(string filename, bool resyncRequested = false) {
 		// Initialise the database monitor used to serialise all database access
-		databaseLock = new Object();
+		version (OnDemand) {
+			databaseLock = new Mutex();
+			namespaceReady = new Condition(databaseLock);
+		} else {
+			databaseLock = new Object();
+		}
 		
 		db = Database(filename);
 		int dbVersion;
@@ -375,12 +449,14 @@ final class ItemDatabase {
 		} 
 		
 		insertItemStmt = "
-			INSERT OR REPLACE INTO item (driveId, id, name, remoteName, type, eTag, cTag, mtime, parentId, quickXorHash, sha256Hash, remoteDriveId, remoteParentId, remoteId, remoteType, syncStatus, size, relocDriveId, relocParentId)
-			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+			INSERT OR REPLACE INTO item (driveId, id, name, remoteName, type, eTag, cTag, mtime, parentId, quickXorHash, sha256Hash, remoteDriveId, remoteParentId, remoteId, remoteType, syncStatus, size, relocDriveId, relocParentId, hydrationState)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
 		";
+		// Graph metadata does not establish local residency. An incoming unknown
+		// state preserves an existing record's residency; explicit states update it.
 		updateItemStmt = "
 			UPDATE item
-			SET name = ?3, remoteName = ?4, type = ?5, eTag = ?6, cTag = ?7, mtime = ?8, parentId = ?9, quickXorHash = ?10, sha256Hash = ?11, remoteDriveId = ?12, remoteParentId = ?13, remoteId = ?14, remoteType = ?15, syncStatus = ?16, size = ?17, relocDriveId = ?18, relocParentId = ?19
+			SET name = ?3, remoteName = ?4, type = ?5, eTag = ?6, cTag = ?7, mtime = ?8, parentId = ?9, quickXorHash = ?10, sha256Hash = ?11, remoteDriveId = ?12, remoteParentId = ?13, remoteId = ?14, remoteType = ?15, syncStatus = ?16, size = ?17, relocDriveId = ?18, relocParentId = ?19, hydrationState = CASE WHEN ?20 = '0' THEN hydrationState ELSE ?20 END
 			WHERE driveId = ?1 AND id = ?2
 		";
 		// Variant of updateItemStmt that leaves the record untouched when every stored column already holds the supplied value.
@@ -396,9 +472,9 @@ final class ItemDatabase {
 		// (see upsert()), so all other callers keep the unconditional update.
 		updateItemIfChangedStmt = "
 			UPDATE item
-			SET name = ?3, remoteName = ?4, type = ?5, eTag = ?6, cTag = ?7, mtime = ?8, parentId = ?9, quickXorHash = ?10, sha256Hash = ?11, remoteDriveId = ?12, remoteParentId = ?13, remoteId = ?14, remoteType = ?15, syncStatus = ?16, size = ?17, relocDriveId = ?18, relocParentId = ?19
+			SET name = ?3, remoteName = ?4, type = ?5, eTag = ?6, cTag = ?7, mtime = ?8, parentId = ?9, quickXorHash = ?10, sha256Hash = ?11, remoteDriveId = ?12, remoteParentId = ?13, remoteId = ?14, remoteType = ?15, syncStatus = ?16, size = ?17, relocDriveId = ?18, relocParentId = ?19, hydrationState = CASE WHEN ?20 = '0' THEN hydrationState ELSE ?20 END
 			WHERE driveId = ?1 AND id = ?2
-			AND NOT (name IS ?3 AND remoteName IS ?4 AND type IS ?5 AND eTag IS ?6 AND cTag IS ?7 AND mtime IS ?8 AND parentId IS ?9 AND quickXorHash IS ?10 AND sha256Hash IS ?11 AND remoteDriveId IS ?12 AND remoteParentId IS ?13 AND remoteId IS ?14 AND remoteType IS ?15 AND syncStatus IS ?16 AND size IS ?17 AND relocDriveId IS ?18 AND relocParentId IS ?19)
+			AND NOT (name IS ?3 AND remoteName IS ?4 AND type IS ?5 AND eTag IS ?6 AND cTag IS ?7 AND mtime IS ?8 AND parentId IS ?9 AND quickXorHash IS ?10 AND sha256Hash IS ?11 AND remoteDriveId IS ?12 AND remoteParentId IS ?13 AND remoteId IS ?14 AND remoteType IS ?15 AND syncStatus IS ?16 AND size IS ?17 AND relocDriveId IS ?18 AND relocParentId IS ?19 AND hydrationState IS (CASE WHEN ?20 = '0' THEN hydrationState ELSE ?20 END))
 		";
 		deleteOrphanItemStmt = "
 			DELETE FROM item
@@ -535,6 +611,7 @@ final class ItemDatabase {
 				size             TEXT,
 				relocDriveId     TEXT,
 				relocParentId    TEXT,
+				hydrationState   INTEGER NOT NULL DEFAULT 0 CHECK (hydrationState IN (0, 1, 2)),
 				PRIMARY KEY (driveId, id),
 				FOREIGN KEY (driveId, parentId)
 				REFERENCES item (driveId, id)
@@ -696,6 +773,30 @@ final class ItemDatabase {
 				executionStmt.exec();
 			} catch (SqliteException exception) {
 				// Handle errors appropriately
+				detailSQLErrorMessage(exception);
+			}
+		}
+	}
+
+	// Classify only the exact file version that was inspected. Do not rewrite
+	// Graph metadata, syncStatus or deltaLink, or change a known residency state.
+	void markHydratedIfCurrent(const ref Item item) {
+		if (item.hydrationState != HydrationState.unknown) return;
+		if (item.type != ItemType.file && !(item.type == ItemType.remote && item.remoteType == ItemType.file)) return;
+		synchronized(databaseLock) {
+			try {
+				auto stmt = db.prepare("UPDATE item SET hydrationState = 1 WHERE driveId = ?1 AND id = ?2 AND hydrationState = 0 AND (type = 'file' OR (type = 'remote' AND remoteType = 'file')) AND name IS ?3 AND COALESCE(parentId, '') = COALESCE(?4, '') AND COALESCE(eTag, '') = COALESCE(?5, '') AND COALESCE(size, '') = COALESCE(?6, '') AND COALESCE(quickXorHash, '') = COALESCE(?7, '') AND COALESCE(sha256Hash, '') = COALESCE(?8, '')");
+				scope(exit) stmt.finalise();
+				stmt.bind(1, item.driveId);
+				stmt.bind(2, item.id);
+				stmt.bind(3, item.name);
+				stmt.bind(4, item.parentId);
+				stmt.bind(5, item.eTag);
+				stmt.bind(6, item.size);
+				stmt.bind(7, item.quickXorHash);
+				stmt.bind(8, item.sha256Hash);
+				stmt.exec();
+			} catch (SqliteException exception) {
 				detailSQLErrorMessage(exception);
 			}
 		}
@@ -918,6 +1019,171 @@ final class ItemDatabase {
 		}
 	}
 
+	// Fail closed if a database containing cloud-only records is opened for conventional sync.
+	bool hasCloudOnlyRecords() {
+		synchronized(databaseLock) {
+			auto query = db.prepare("SELECT 1 FROM item WHERE hydrationState = 2 LIMIT 1");
+			scope(exit) query.finalise();
+			auto rows = query.execStrictRead();
+			return !rows.empty;
+		}
+	}
+
+	version (OnDemand) {
+		// Resolve the namespace path, following shared-folder shortcuts in the same
+		// manner as selectByPath(). Unlike selectByPath, a query failure cannot
+		// masquerade as an absent item.
+		private bool resolveNamespaceItem(string path, string rootDriveId, out Item item) {
+			Item current = { driveId: rootDriveId };
+			string relativePath = "root/" ~ (startsWith(path, "./") || path == "." ? path.chompPrefix(".") : path);
+			auto query = db.prepare("SELECT * FROM item WHERE name = ?1 AND driveId IS ?2 AND parentId IS ?3 LIMIT 2");
+			scope(exit) query.finalise();
+			foreach (name; pathSplitter(relativePath)) {
+				if (!current.id.empty && current.type != ItemType.dir && current.type != ItemType.root) {
+					return false;
+				}
+				query.bind(1, name);
+				query.bind(2, current.driveId);
+				query.bind(3, current.id);
+				auto rows = query.execStrictRead();
+				if (rows.empty) {
+					return false;
+				}
+				current = buildItem(rows);
+				rows.step();
+				if (!rows.empty) {
+					throw new Exception("Ambiguous on-demand namespace identity");
+				}
+				if (current.type == ItemType.remote) {
+					if (current.remoteDriveId.length == 0 || current.remoteId.length == 0) {
+						return false;
+					}
+					Item child;
+					if (!selectById(current.remoteDriveId, current.remoteId, child)) {
+						return false;
+					}
+					if (child.type == ItemType.remote) {
+						return false;
+					}
+					current = child;
+				}
+			}
+			item = current;
+			return true;
+		}
+
+		// Allow brief contention within the helper's 250 ms reply timeout.
+		// Release the mutex while waiting for the sync thread to commit or roll back.
+		private bool lockOnDemandRead() {
+			import core.thread : Thread;
+			auto deadline = MonoTime.currTime() + dur!"msecs"(200);
+			while (!databaseLock.tryLock()) {
+				if (MonoTime.currTime() >= deadline) return false;
+				Thread.sleep(dur!"usecs"(50));
+			}
+			bool ready = false;
+			scope(exit) { if (!ready) databaseLock.unlock(); }
+			if (!databaseInitialised) return false;
+			if (db.inTransaction()) {
+				namespaceWaiting = true;
+				scope(exit) {
+					namespaceWaiting = false;
+					namespaceReady.notify();
+				}
+				while (db.inTransaction()) {
+					auto now = MonoTime.currTime();
+					if (now >= deadline || !namespaceReady.wait(deadline - now)) return false;
+				}
+			}
+			ready = true;
+			return true;
+		}
+
+		string lookupOnDemandMetadata(string path, string rootDriveId) {
+			if (!lockOnDemandRead()) return `{"status":"busy"}`;
+			scope(exit) databaseLock.unlock();
+			Item item;
+			if (!resolveNamespaceItem(path, rootDriveId, item)) {
+				return `{"status":"not_found"}`;
+			}
+			return JSONValue([
+				"status": JSONValue("ok"),
+				"driveId": JSONValue(item.driveId),
+				"id": JSONValue(item.id),
+				"parentId": JSONValue(item.parentId),
+				"name": JSONValue(item.name),
+				"type": JSONValue(to!string(item.type)),
+				"remoteType": JSONValue(to!string(item.remoteType)),
+				"mtime": JSONValue(item.mtime.toISOExtString()),
+				"mtimeSeconds": JSONValue(item.mtime.toUnixTime()),
+				"size": JSONValue(item.size),
+				"hydrationState": JSONValue(cast(int) item.hydrationState)
+			]).toString();
+		}
+
+		// Capture just this directory's cloud-only names once. Later IPC pages
+		// need neither a database lock nor an unchanged database revision.
+		string listOnDemandChildren(string path, string rootDriveId, ref OnDemandListingCursor cursor,
+			bool continuation, size_t byteBudget) {
+			bool keepCursor = false;
+			scope(exit) { if (!keepCursor) cursor = OnDemandListingCursor.init; }
+			if (continuation) {
+				if (cursor.names.empty || cursor.path != path || cursor.rootDriveId != rootDriveId) return `{"status":"busy"}`;
+			} else {
+				cursor = OnDemandListingCursor.init;
+				if (!lockOnDemandRead()) return `{"status":"busy"}`;
+				scope(exit) databaseLock.unlock();
+				Item item;
+				if (!resolveNamespaceItem(path, rootDriveId, item) || (item.type != ItemType.dir && item.type != ItemType.root))
+					return `{"status":"not_found"}`;
+				cursor.path = path;
+				cursor.rootDriveId = rootDriveId;
+				auto query = db.prepare("SELECT name,length(CAST(name AS BLOB)) FROM item INDEXED BY item_children_idx WHERE driveId=?1 AND parentId=?2 AND type='file' AND hydrationState=2 ORDER BY rowid");
+				scope(exit) query.finalise();
+				query.bind(1, item.driveId);
+				query.bind(2, item.id);
+				auto rows = query.execStrictRead();
+				bool skippedLongName;
+				while (!rows.empty) {
+					auto name = rows.front[0];
+					// Reject embedded NULs before copying the borrowed SQLite text.
+					if (name.length != to!size_t(rows.front[1])) return `{"status":"unrepresentable"}`;
+					if (name.length > 255) {
+						skippedLongName = true;
+					} else {
+						cursor.names ~= name.idup;
+					}
+					rows.step();
+				}
+				if (skippedLongName) addLogEntry("WARNING: Skipping on-demand filenames longer than 255 bytes in: " ~ path, ["info"]);
+			}
+
+			string reply = `{"status":"ok","names":[`;
+			immutable string moreSuffix = `],"more":false}`;
+			size_t count;
+			string directory = path == "." ? "/" : path[1 .. $];
+			while (count < cursor.names.length && count < 128) {
+				auto name = cursor.names[count];
+				if (!validOnDemandNamespaceChild(directory, name)) {
+					addLogEntry("WARNING: On-demand directory contains a filename that cannot be represented locally: " ~ path, ["info"]);
+					return `{"status":"unrepresentable"}`;
+				}
+				string encoded = JSONValue(name).toString();
+				if (reply.length + (count ? 1 : 0) + encoded.length + moreSuffix.length > byteBudget) {
+					if (!count) return `{"status":"response_too_large"}`;
+					break;
+				}
+				if (count) reply ~= ",";
+				reply ~= encoded;
+				++count;
+			}
+			cursor.names = cursor.names[count .. $];
+			keepCursor = !cursor.names.empty;
+			return reply ~ (keepCursor ? `],"more":true}` : moreSuffix);
+		}
+
+	}
+
 	// same as selectByPath() but it does not traverse remote folders, returns the remote element if that is what is required
 	bool selectByPathIncludingRemoteItems(const(char)[] path, string rootDriveId, out Item item) {
 		synchronized(databaseLock) {
@@ -1038,6 +1304,7 @@ final class ItemDatabase {
 			bind(17, size);
 			bind(18, relocDriveId);
 			bind(19, relocParentId);
+			bind(20, to!string(cast(int) hydrationState));
 		}
 	}
 
@@ -1125,6 +1392,18 @@ final class ItemDatabase {
 			default: item.remoteType = ItemType.none;    break; // Default to ItemType.none
 		}
 		
+		// Decode only recognised persistent residency states.
+		switch (dbRow[ItemDatabaseColumn.hydrationState]) {
+			case "0": item.hydrationState = HydrationState.unknown;   break;
+			case "1": item.hydrationState = HydrationState.hydrated;  break;
+			case "2": item.hydrationState = HydrationState.cloudOnly; break;
+			default:
+				addLogEntry("FATAL: Invalid DB hydrationState value: " ~ dbRow[ItemDatabaseColumn.hydrationState].idup);
+				addLogEntry("A --resync is required to rebuild the local item database.");
+				forceExit(EXIT_RESYNC_REQUIRED);
+				break;
+		}
+
 		// Return item
 		return item;
 	}
@@ -1627,6 +1906,11 @@ final class ItemDatabase {
 				return;
 			}
 
+			version (OnDemand) {
+				// Let the single namespace reader woken by the previous commit
+				// acquire the mutex before starting another batch.
+				if (namespaceWaiting) namespaceReady.wait(dur!"msecs"(10));
+			}
 			try {
 				if (debugLogging) {addLogEntry("Beginning a database transaction", ["debug"]);}
 				db.exec("BEGIN TRANSACTION;");
@@ -1656,6 +1940,7 @@ final class ItemDatabase {
 			try {
 				if (debugLogging) {addLogEntry("Committing the database transaction", ["debug"]);}
 				db.exec("COMMIT;");
+				version (OnDemand) { if (namespaceWaiting) namespaceReady.notify(); }
 			} catch (SqliteException exception) {
 				addLogEntry();
 				databaseFailureCount++;
@@ -1680,6 +1965,7 @@ final class ItemDatabase {
 			try {
 				if (debugLogging) {addLogEntry("Rolling back the database transaction", ["debug"]);}
 				db.exec("ROLLBACK;");
+				version (OnDemand) { if (namespaceWaiting) namespaceReady.notify(); }
 			} catch (SqliteException exception) {
 				addLogEntry();
 				databaseFailureCount++;
