@@ -939,6 +939,7 @@ int main(string[] cliArgs) {
 			// Running as --synchronize. If runtime configuration output was requested,
 			// include the unavailable/disabled time state before exiting.
 			displaySystemTimeValidationDetails(appConfig);
+			displayCryptographyAssessment(appConfig, startupServiceProbe);
 			addLogEntry();
 			addLogEntry("ERROR: Unable to reach the Microsoft OneDrive API service, unable to initialise application");
 			addLogEntry();
@@ -960,6 +961,7 @@ int main(string[] cliArgs) {
 	if (online) {
 		validateSystemTime(appConfig, startupServiceProbe);
 		displaySystemTimeValidationDetails(appConfig);
+		displayCryptographyAssessment(appConfig, startupServiceProbe);
 		if (monitorRuntimeStatus.enabled) writeMonitorStatusFile();
 
 		if (!appConfig.systemTimeAllowsSync()) {
